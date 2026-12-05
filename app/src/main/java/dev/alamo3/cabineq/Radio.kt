@@ -42,7 +42,7 @@ object Radio {
     /** How long an artist's candidate pool is reused before it is fetched again. */
     private const val CACHE_TTL_MS = 6 * 3600_000L
     /** Artists whose pools are kept (in memory and on disk). */
-    private const val POOLS_KEPT = 8
+    private const val POOLS_KEPT = 12      // a few anchors and their exploration rings
     /** Matched songs the background matcher keeps ready among the best-ranked candidates. */
     private const val READY_TARGET = 30
     /** A pick prefers a ready song among this many of the best-ranked ones. */
@@ -68,7 +68,8 @@ object Radio {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Track>?) = size > 2000
         })
 
-    private class Candidate(val track: Track, val source: String)
+    /** [anchor]: the artist whose neighbourhood it came from (set when a session pools them). */
+    private class Candidate(val track: Track, val source: String, val anchor: String? = null)
     private class Pool(val artist: String, val at: Long, val candidates: List<Candidate>)
 
     /** Pools by artist (lowercase), least recently used first. Guarded by [buildLock]. */
@@ -83,6 +84,88 @@ object Radio {
 
     /** Why the radio queued [t], or null when the listener chose it themselves. */
     fun reasonFor(t: Track): String? = synchronized(reasons) { Taste.keys(t).firstNotNullOfOrNull { reasons[it] } }
+
+    // ---------------------------------------------------------------- session
+
+    /** This listening session's anchors and mood; replaced when the radio starts on another artist. */
+    @Volatile private var session: RadioSession? = null
+    /** Where recent picks came from, by song, so a reaction to one can be credited. */
+    private val picks = object : LinkedHashMap<String, RadioSession.Pick>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RadioSession.Pick>?) = size > 200
+    }
+    private val rnd = java.util.Random()
+    /** Nebula lookups for an exploratory pick before settling for a familiar one. */
+    private const val MAX_EXPLORE_TRIES = 2
+
+    private fun sessionFor(seedArtist: String): RadioSession {
+        session?.let { if (it.seed.equals(seedArtist, ignoreCase = true)) return it }
+        DLog.i(TAG, "session: new, anchored on $seedArtist")
+        return RadioSession(seedArtist).also { session = it }
+    }
+
+    /** Every anchor's pool together, each candidate tagged with its anchor. */
+    private fun sessionCandidates(context: Context, s: RadioSession): List<Candidate>? {
+        val all = s.anchors().flatMap { a ->
+            poolFor(context, a).orEmpty().map { Candidate(it.track, it.source, a) }
+        }.distinctBy { key(it.track) }
+        return all.ifEmpty { null }
+    }
+
+    /**
+     * A listener's reaction to a song while a radio is on: moves the session mood (a skip means
+     * "not now", and fades), and may make the song's artist a new anchor so the radio follows.
+     */
+    fun onSignal(context: Context, kind: Taste.Kind, track: Track, value: Float) {
+        val s = session ?: return
+        val pick = synchronized(picks) { Taste.keys(track).firstNotNullOfOrNull { picks[it] } }
+        val artist = primaryArtist(track.artist)
+        val level = Settings(context).radioAdventure
+        val added = s.onSignal(kind, value, pick, artist, level, rnd.nextFloat())
+        if (pick?.explore == true || added != null) {
+            DLog.i(TAG, "session: ${kind.name.lowercase()} on \"${track.title}\"" +
+                (if (pick?.explore == true) " (an exploratory pick)" else "") +
+                (added?.let { ", now also following $it" } ?: "") +
+                ", explore rate ${"%.0f".format(s.exploreRate(level) * 100)}%, anchors ${s.anchors()}")
+        }
+        // Build the new neighbourhood ahead of the next pick.
+        if (added != null) {
+            val app = context.applicationContext
+            builders.execute { runCatching { poolFor(app, added) } }
+        }
+    }
+
+    /**
+     * Further out from [artist]: artists similar to its similar artists, minus the first ring.
+     * Deezer's "similar" stays inside one style; two steps out is where the radio finds a
+     * neighbouring one. Cached like a pool.
+     */
+    private fun explorePool(context: Context, artist: String): List<Candidate>? {
+        loadCache(context)
+        val k = "~explore:" + artist.lowercase()
+        synchronized(buildLock) {
+            pools[k]?.let { if (SystemClock.elapsedRealtime() - it.at < CACHE_TTL_MS) return it.candidates }
+        }
+        val started = SystemClock.elapsedRealtime()
+        val id = runCatching { Discover.artistId(artist) }.getOrNull() ?: return null
+        val first = runCatching { Discover.related(id, 12) }.getOrDefault(emptyList())
+        if (first.isEmpty()) return null
+        val ring1 = first.map { it.name.lowercase() }.toSet() + artist.lowercase()
+        val hops = first.shuffled(rnd).take(4).map { a ->
+            builders.submit(Callable { runCatching { Discover.related(a.id, 8) }.getOrDefault(emptyList()) })
+        }
+        val ring2 = hops.flatMap { f -> runCatching { f.get(15, TimeUnit.SECONDS) }.getOrDefault(emptyList()) }
+            .filter { it.name.lowercase() !in ring1 && Taste.profile(context).artistScore(it.name) > -3f }
+            .distinctBy { it.id }
+            .shuffled(rnd)
+            .take(8)
+        val out = runCatching { Discover.topOf(ring2, 2) }.getOrDefault(emptyList())
+            .map { Candidate(it, "explore", artist) }
+            .distinctBy { key(it.track) }
+        if (out.isEmpty()) return null
+        synchronized(buildLock) { pools[k] = Pool(k, started, out) }
+        DLog.i(TAG, "explore pool around $artist: ${out.size} songs from ${ring2.map { it.name }}")
+        return out
+    }
 
     /** Why the last pick was made, shown in settings so the engine is never a black box. */
     @Volatile var lastReason: String? = null
@@ -120,60 +203,77 @@ object Radio {
                 DLog.i(TAG, "next: no artist to go on (seed \"${seed.title}\")")
                 return null
             }
-        val candidates = poolFor(context, artist) ?: run {
+        val session = sessionFor(artist)
+        val level = Settings(context).radioAdventure
+        val candidates = sessionCandidates(context, session) ?: poolFor(context, artist) ?: run {
             DLog.i(TAG, "next: no related songs for $artist")
             return null
         }
-        val ranked = rank(context, candidates, exclude, sessionArtists, currentArtist, artist)
-        DLog.i(TAG, "next: $artist, ${candidates.size} related, ${ranked.size} left after excluding ${exclude.size} queued")
+        val ranked = rank(context, candidates, exclude, sessionArtists, currentArtist, artist, session)
+        DLog.i(TAG, "next: $artist (anchors ${session.anchors()}), ${candidates.size} related, ${ranked.size} left after excluding ${exclude.size} queued")
         // Keep the background matcher on this artist: it is what makes the next pick instant.
         prepare(context, seed)
-        // 1. A song already matched (in the background, or earlier) among the best few: no
-        //    request at all. Slightly lower-ranked but ready beats best-ranked but unknown.
-        var picked: Pair<Candidate, Float>? = null
-        var track: Track? = null
-        for (c in ranked.take(READY_WINDOW)) {
-            val ready = readyCopy(c.first.track) ?: continue
-            picked = c; track = ready; break
-        }
-        // 2. Nothing ready yet (a radio just started): match live, the best few, with a short
-        //    timeout. Only a real miss writes a song off; a timeout just moves on.
         val link = Settings(context).addonLink
-        var tries = 0
-        if (picked == null) for (c in ranked) {
-            readyCopy(c.first.track)?.let { picked = c; track = it }
-            if (picked != null) break
-            if (link.isBlank() || tries >= MAX_MATCH_TRIES) break
-            val k = key(c.first.track)
-            if (isUnmatched(k)) continue
-            tries++
-            when (val r = AddonMatch.match(EclipseAddon(link, MATCH_TIMEOUT_MS), c.first.track)) {
-                is AddonMatch.Outcome.Found -> {
-                    val copy = remember(c.first.track, r.track)
-                    // Matched to a song that is already queued under another name: not again.
-                    if (identity(copy).none { it in exclude }) { track = copy; picked = c }
-                }
-                AddonMatch.Outcome.NotFound -> {
-                    unmatched[k] = System.currentTimeMillis()
-                    DLog.i(TAG, "not on Nebula: ${c.first.track.title} (${c.first.track.artist})")
-                }
-                is AddonMatch.Outcome.Failed ->
-                    DLog.i(TAG, "Nebula did not answer for ${c.first.track.title}: ${r.error.javaClass.simpleName}")
+
+        /** The best of [list] that is playable: a ready copy among the top few, else live matches. */
+        fun choose(list: List<Pair<Candidate, Float>>, maxTries: Int): Pair<Pair<Candidate, Float>, Track>? {
+            // 1. A song already matched (in the background, or earlier) among the best few: no
+            //    request at all. Slightly lower-ranked but ready beats best-ranked but unknown.
+            for (c in list.take(READY_WINDOW)) {
+                val ready = readyCopy(c.first.track) ?: continue
+                return c to ready
             }
-            if (picked != null) break
-        }
-        val best = picked ?: run {
+            // 2. Nothing ready yet (a radio just started): match live, the best few, with a short
+            //    timeout. Only a real miss writes a song off; a timeout just moves on.
+            var tries = 0
+            for (c in list) {
+                readyCopy(c.first.track)?.let { return c to it }
+                if (link.isBlank() || tries >= maxTries) break
+                val k = key(c.first.track)
+                if (isUnmatched(k)) continue
+                tries++
+                when (val r = AddonMatch.match(EclipseAddon(link, MATCH_TIMEOUT_MS), c.first.track)) {
+                    is AddonMatch.Outcome.Found -> {
+                        val copy = remember(c.first.track, r.track)
+                        // Matched to a song that is already queued under another name: not again.
+                        if (identity(copy).none { it in exclude }) return c to copy
+                    }
+                    AddonMatch.Outcome.NotFound -> {
+                        unmatched[k] = System.currentTimeMillis()
+                        DLog.i(TAG, "not on Nebula: ${c.first.track.title} (${c.first.track.artist})")
+                    }
+                    is AddonMatch.Outcome.Failed ->
+                        DLog.i(TAG, "Nebula did not answer for ${c.first.track.title}: ${r.error.javaClass.simpleName}")
+                }
+            }
             DLog.i(TAG, "next: none of the top picks are on Nebula ($tries tried)")
             return null
         }
+
+        // Now and then, a step further out (more often when exploring has been going well).
+        val rate = session.exploreRate(level)
+        val explored = if (rnd.nextFloat() < rate) {
+            val out = explorePool(context, session.newestAnchor())
+            if (out == null) null
+            else choose(rank(context, out, exclude, sessionArtists, currentArtist, artist, session), MAX_EXPLORE_TRIES)
+                .also { if (it == null) DLog.i(TAG, "explore: nothing playable around ${session.newestAnchor()}, a familiar pick instead") }
+        } else null
+        val chosen = explored ?: choose(ranked, MAX_MATCH_TRIES) ?: return null
+        val best = chosen.first
+        val track: Track? = chosen.second
         val t = track ?: return null
         val profile = Taste.profile(context)
         val currentKey = primaryArtist(currentArtist)?.lowercase()
+        val anchor = best.first.anchor ?: artist
         val source = when (best.first.source) {
             "artist" -> if (primaryArtist(t.artist)?.lowercase() == currentKey) "same artist" else "more from ${t.artist}"
             "scene" -> "another artist from the same playlists"
-            "similar" -> "similar to $artist"
+            "similar" -> "similar to $anchor"
+            "explore" -> "a step further out from $anchor"
             else -> "similar to artists you play"
+        }
+        synchronized(picks) {
+            picks[key(t)] = RadioSession.Pick(anchor, primaryArtist(t.artist), best.first.source == "explore")
         }
         val why = "$source · ${profile.why(best.first.track, sessionArtists)}"
         lastReason = "${t.title} — $why"
@@ -230,6 +330,7 @@ object Radio {
         sessionArtists: Set<String>,
         currentArtist: String?,
         seedArtist: String?,
+        session: RadioSession? = null,
     ): List<Pair<Candidate, Float>> {
         val profile = Taste.profile(context)
         val now = System.currentTimeMillis()
@@ -272,6 +373,9 @@ object Radio {
                 if (a != null) score -= 1.0f * sessionKeys.count { it == a }
                 // Break out of an artist streak.
                 if (a != null && a != seedKey && seedRun >= 2) score += 1.2f
+                // This session's mood: what was skipped tonight sinks for a while, what was
+                // played through rises. It fades, so "not now" never becomes "never".
+                if (session != null) score += session.bonus(candidate.anchor, primaryArtist(t.artist))
                 // A little shuffle so the same seed doesn't give the same order every time.
                 score += jitter.nextFloat() * 0.6f
                 candidate to score
@@ -350,10 +454,11 @@ object Radio {
             // Only while a radio is on: nothing is fetched for a queue that will just end.
             if (FilePlayer.peek()?.radioActive != true) break
             val link = Settings(context).addonLink.takeIf { it.isNotBlank() } ?: break
-            val pool = poolFor(context, artist) ?: break
+            val s = session?.takeIf { it.seed.equals(artist, ignoreCase = true) }
+            val pool = s?.let { sessionCandidates(context, it) } ?: poolFor(context, artist) ?: break
             val queue = FilePlayer.peek()?.queue.orEmpty()
             val exclude = queue.flatMap { identity(it) }.toHashSet()
-            val top = rank(context, pool, exclude, emptySet(), null, artist)
+            val top = rank(context, pool, exclude, emptySet(), null, artist, s)
                 .take(READY_TARGET + READY_WINDOW).map { it.first.track }
             val ready = top.count { readyCopy(it) != null }
             val next = top.firstOrNull { readyCopy(it) == null && !isUnmatched(key(it)) }

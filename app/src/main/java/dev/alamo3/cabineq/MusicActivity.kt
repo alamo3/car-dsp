@@ -2533,6 +2533,16 @@ class MusicActivity : Activity() {
             "When the queue runs out, keep going with radio picks based on its last song, whether it was a playlist, an album or a shelf. " +
                 "Off: the music stops at the end of the queue (a radio you start from a song still keeps going). Applies from the next thing you play.",
             12f, Ui.TEXT_2, lines = 5).apply { setPadding(0, dp(8), 0, dp(12)) })
+        val adventure = arrayOf("Familiar", "Balanced", "Adventurous")
+        page.addView(Ui.pill(this, "Radio: ${adventure[settings.radioAdventure]}", filled = false) {
+            settings.radioAdventure = (settings.radioAdventure + 1) % adventure.size
+            renderSettings()
+        }, wrapLp(top = 4))
+        page.addView(Ui.text(this,
+            "How far the radio strays. It follows songs you play through or like into new directions, and now and then " +
+                "tries something a step further out. Skips steer it away for a while — not for good: you may just not be " +
+                "in the mood. Familiar strays least, Adventurous most.",
+            12f, Ui.TEXT_2, lines = 5).apply { setPadding(0, dp(8), 0, dp(12)) })
         page.addView(Ui.pill(this, "Send playback diagnostics: ${if (settings.diagnosticsEnabled) "on" else "off"}", filled = false) {
             Diag.setEnabled(this, !settings.diagnosticsEnabled)
             renderSettings()

@@ -164,6 +164,11 @@ class Settings(context: Context) {
             if (v == null) remove(KEY_RADIO_SEED) else putString(KEY_RADIO_SEED, v.toJson().toString())
         }.apply()
 
+    /** How far the radio strays: 0 familiar, 1 balanced, 2 adventurous. */
+    var radioAdventure: Int
+        get() = prefs.getInt("radio_adventure", 1).coerceIn(0, 2)
+        set(v) = prefs.edit().putInt("radio_adventure", v.coerceIn(0, 2)).apply()
+
     /** Prefetch the next queued track to disk so track changes are instant. */
     var cacheEnabled: Boolean
         get() = prefs.getBoolean(KEY_CACHE_ENABLED, true)

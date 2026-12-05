@@ -273,7 +273,13 @@ class FilePlayer private constructor(private val context: Context) {
 
     init {
         Diag.init(context)
-        Taste.onSignal = { kind, track, value -> radioPool.execute { runCatching { reviseRadio(kind, track, value) } } }
+        Taste.onSignal = { kind, track, value ->
+            radioPool.execute {
+                // The session first (mood, anchors), then the revision of upcoming picks.
+                if (radioSeed != null) runCatching { Radio.onSignal(context, kind, track, value) }
+                runCatching { reviseRadio(kind, track, value) }
+            }
+        }
         repeat = runCatching { Repeat.valueOf(settings.repeatMode) }.getOrDefault(Repeat.OFF)
         restoreQueue()
         // The mix rate follows the route (speaker 48k, a USB DAC maybe 96k, BT often 44.1),

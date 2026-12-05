@@ -88,3 +88,53 @@ class SourceRaceTest {
         assertEquals(1, RadioRevision.countSkip(one, t + RadioRevision.MEMORY_MS + 1).first)
     }
 }
+
+/** The radio's session memory: anchors that drift, mood that fades, exploration that adapts. */
+class RadioSessionTest {
+    private var clock = 1_000_000_000L
+    private fun session() = RadioSession("Vicetone") { clock }
+    private val explorePick = RadioSession.Pick("Vicetone", "Some Band", explore = true)
+
+    @org.junit.Test fun `a liked song always becomes an anchor`() {
+        val s = session()
+        val added = s.onSignal(Taste.Kind.LIKE, 1f, null, "Lauv", level = 1, drift = 0.99f)
+        org.junit.Assert.assertEquals("Lauv", added)
+        org.junit.Assert.assertEquals(listOf("Vicetone", "Lauv"), s.anchors())
+        org.junit.Assert.assertEquals("Lauv", s.newestAnchor())
+    }
+
+    @org.junit.Test fun `a played-through song drifts by chance, more when adventurous`() {
+        val s = session()
+        org.junit.Assert.assertNull(s.onSignal(Taste.Kind.COMPLETE, 1f, null, "Lauv", level = 0, drift = 0.4f))
+        org.junit.Assert.assertEquals("Lauv", s.onSignal(Taste.Kind.COMPLETE, 1f, null, "Lauv", level = 2, drift = 0.4f))
+    }
+
+    @org.junit.Test fun `anchors are capped and the least wanted goes`() {
+        val s = session()
+        s.onSignal(Taste.Kind.SKIP, 0.1f, RadioSession.Pick("Vicetone", "X", false), "X", 1, 1f)  // Vicetone: not now
+        listOf("A", "B", "C").forEach { s.onSignal(Taste.Kind.LIKE, 1f, null, it, 1, 0f) }
+        org.junit.Assert.assertEquals(RadioSession.MAX_ANCHORS, s.anchors().size)
+        org.junit.Assert.assertTrue("Vicetone" !in s.anchors())
+    }
+
+    @org.junit.Test fun `a skip lowers the anchor for now and fades within the hour`() {
+        val s = session()
+        val pick = RadioSession.Pick("Vicetone", "Some Band", explore = false)
+        s.onSignal(Taste.Kind.SKIP, 0.1f, pick, "Some Band", 1, 1f)
+        org.junit.Assert.assertTrue(s.bonus("Vicetone", "Some Band") < -2f)
+        clock += 90 * 60_000L
+        org.junit.Assert.assertTrue("still held against it after 90 min", s.bonus("Vicetone", "Some Band") > -0.3f)
+    }
+
+    @org.junit.Test fun `exploration adapts to how explorations go`() {
+        val s = session()
+        val base = s.exploreRate(1)
+        s.onSignal(Taste.Kind.SKIP, 0.05f, explorePick, "Some Band", 1, 1f)
+        s.onSignal(Taste.Kind.SKIP, 0.05f, explorePick, "Other Band", 1, 1f)
+        org.junit.Assert.assertTrue(s.exploreRate(1) < base)
+        val s2 = session()
+        s2.onSignal(Taste.Kind.LIKE, 1f, explorePick, "Some Band", 1, 1f)
+        org.junit.Assert.assertTrue(s2.exploreRate(1) > base)
+        org.junit.Assert.assertTrue(session().exploreRate(2) > session().exploreRate(0))
+    }
+}
