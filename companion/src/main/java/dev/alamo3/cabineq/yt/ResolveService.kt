@@ -79,7 +79,9 @@ class ResolveService : Service() {
         } catch (e: Exception) {
             reply.putBoolean("ok", false)
             reply.putBoolean("notFound", e is Yt.NotFound)
-            reply.putString("error", e.message?.lineSequence()?.lastOrNull { it.isNotBlank() }?.take(300) ?: e.javaClass.simpleName)
+            // The kind first, so CabinEQ's log tells "YouTube changed" from "no such song".
+            val kind = if (e is Yt.NotFound) "not found" else Yt.Failure.of(e.message).name.lowercase()
+            reply.putString("error", "[$kind] " + (e.message?.lineSequence()?.lastOrNull { it.isNotBlank() }?.take(300) ?: e.javaClass.simpleName))
             Log.w(TAG, "\"$title\" failed: ${e.message}")
         }
         replyTo?.let { send(it, reply) }

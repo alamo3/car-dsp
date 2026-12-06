@@ -36,6 +36,78 @@ object Yt {
 
     class NotFound(message: String) : Exception(message)
 
+    /** What a yt-dlp error means, read from its message. */
+    enum class Failure {
+        /** yt-dlp no longer understands YouTube (YouTube changed): a newer yt-dlp usually fixes it. */
+        OUTDATED,
+        /** This video can't be played (private, removed, region, age): pick another video. */
+        UNAVAILABLE,
+        /** The network: try again later, nothing to update. */
+        NETWORK,
+        OTHER;
+
+        companion object {
+            fun of(message: String?): Failure {
+                val m = message.orEmpty().lowercase(Locale.ROOT)
+                return when {
+                    UNAVAILABLE_SIGNS.any { it in m } -> UNAVAILABLE
+                    NETWORK_SIGNS.any { it in m } -> NETWORK
+                    OUTDATED_SIGNS.any { it in m } -> OUTDATED
+                    else -> OTHER
+                }
+            }
+            // yt-dlp's own words when its YouTube extractor is behind ("please report this issue
+            // ... Confirm you are on the latest version"), and the usual breakages.
+            private val OUTDATED_SIGNS = listOf(
+                "latest version", "report this issue", "unable to extract", "nsig", "signature",
+                "failed to extract", "player response", "requested format is not available",
+                "http error 403", "sign in to confirm", "po token", "no video formats",
+            )
+            private val UNAVAILABLE_SIGNS = listOf(
+                "video unavailable", "private video", "has been removed", "not available in your country",
+                "age-restricted", "confirm your age", "members-only", "copyright", "this video is not available",
+                "account associated with this video has been terminated", "premieres in",
+            )
+            private val NETWORK_SIGNS = listOf(
+                "unable to download webpage", "timed out", "temporary failure in name resolution",
+                "network is unreachable", "connection reset", "connection refused", "no address associated",
+            )
+        }
+    }
+
+    /** yt-dlp runs share this; an update takes it exclusively so the binary isn't swapped mid-run. */
+    private val ytLock = java.util.concurrent.locks.ReentrantReadWriteLock(true)   // fair: an update is not starved by a stream of runs
+    @Volatile private var lastErrorCheckAt = 0L
+    /** At most one update check driven by errors per this long: they are a GitHub request each. */
+    private const val ERROR_CHECK_GAP_MS = 20 * 60_000L
+    private const val DAY_MS = 24 * 3600_000L
+
+    private fun run(req: YoutubeDLRequest): String =
+        ytLock.readLock().let { l -> l.lock(); try { YoutubeDL.getInstance().execute(req).out } finally { l.unlock() } }
+
+    /**
+     * yt-dlp failed in a way that says it is out of date: update it now (not at most once a day)
+     * and say whether a newer version was installed, so the request can be tried again.
+     */
+    private fun updateAfterError(context: Context, why: String?): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(this) {
+            if (now - lastErrorCheckAt < ERROR_CHECK_GAP_MS) return false
+            lastErrorCheckAt = now
+        }
+        Log.i(TAG, "yt-dlp looks out of date (${why?.lineSequence()?.lastOrNull { it.isNotBlank() }?.take(160)}); checking for an update")
+        val text = update(context)
+        return "DONE" in text.uppercase(Locale.ROOT)
+    }
+
+    /** A daily check even when the companion stays running for days (it used to be at start only). */
+    private fun dailyCheck(context: Context) {
+        val prefs = context.getSharedPreferences("yt", Context.MODE_PRIVATE)
+        if (System.currentTimeMillis() - prefs.getLong("updatedAt", 0) < DAY_MS) return
+        prefs.edit().putLong("updatedAt", System.currentTimeMillis()).apply()   // one at a time
+        Thread { runCatching { update(context) } }.start()
+    }
+
     private val ready = CountDownLatch(1)
     @Volatile var initError: String? = null
         private set
@@ -73,7 +145,11 @@ object Yt {
     /** Updates yt-dlp from its GitHub releases. Returns what happened, for the status screen. */
     fun update(context: Context): String {
         awaitReady()
-        val status = runCatching { YoutubeDL.getInstance().updateYoutubeDL(context.applicationContext) }
+        val w = ytLock.writeLock()
+        val status = runCatching {
+            w.lock()
+            try { YoutubeDL.getInstance().updateYoutubeDL(context.applicationContext) } finally { w.unlock() }
+        }
         val text = status.fold({ "yt-dlp: ${it ?: "checked"}" }, { "yt-dlp update failed: ${it.message}" })
         lastUpdate = text
         context.getSharedPreferences("yt", Context.MODE_PRIVATE).edit()
@@ -87,7 +163,8 @@ object Yt {
      * video; otherwise the best match for title, artist and length.
      */
     fun resolve(context: Context, title: String, artist: String?, durationSec: Int?, videoId: String? = null): Result {
-        if (!videoId.isNullOrBlank()) { awaitReady(); return audio(videoId) }
+        dailyCheck(context)
+        if (!videoId.isNullOrBlank()) { awaitReady(); return audioChecked(context, videoId) }
         val key = songKey(title, artist)
         var id = chosen[key]
         if (id == null) {
@@ -104,7 +181,28 @@ object Yt {
         }
         awaitReady()
         if (id.isEmpty()) throw NotFound("No matching song on YouTube")
-        return audio(id)
+        return try {
+            audioChecked(context, id)
+        } catch (e: Exception) {
+            // This video can't be played: forget it, so the next try picks another one.
+            if (Failure.of(e.message) == Failure.UNAVAILABLE) forget(context, title, artist)
+            throw e
+        }
+    }
+
+    /**
+     * [audio], and when yt-dlp's error says it is out of date: update it on the spot and try once
+     * more. A song that simply isn't there, or a dropped connection, never triggers an update.
+     */
+    private fun audioChecked(context: Context, id: String): Result = try {
+        audio(id)
+    } catch (e: Exception) {
+        val kind = Failure.of(e.message)
+        Log.w(TAG, "yt-dlp failed for $id ($kind): ${e.message?.lineSequence()?.lastOrNull { it.isNotBlank() }}")
+        if (kind == Failure.OUTDATED && updateAfterError(context, e.message)) {
+            Log.i(TAG, "yt-dlp updated; trying $id again")
+            audio(id)
+        } else throw e
     }
 
     /** Forgets the video chosen for a song (it turned out wrong or unplayable). */
@@ -180,7 +278,7 @@ object Yt {
         req.addOption("--flat-playlist")
         req.addOption("--dump-single-json")
         req.addOption("--no-warnings")
-        val out = YoutubeDL.getInstance().execute(req).out
+        val out = run(req)
         val entries = JSONObject(out).optJSONArray("entries") ?: return null
         var best: Pair<String, Double>? = null
         for (i in 0 until entries.length()) {
@@ -249,7 +347,7 @@ object Yt {
         req.addOption("--dump-single-json")
         req.addOption("--no-playlist")
         req.addOption("--no-warnings")
-        val o = JSONObject(YoutubeDL.getInstance().execute(req).out)
+        val o = JSONObject(run(req))
         // With a single format chosen, its fields are on the top level; otherwise in requested_formats.
         val f = o.optJSONArray("requested_formats")?.optJSONObject(0) ?: o
         val url = f.optString("url").takeIf { it.startsWith("http") }
