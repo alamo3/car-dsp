@@ -86,7 +86,8 @@ object YouTubeCompanion {
      * A playable link for [track], blocking up to [timeoutMs]. Throws [NotFound] when YouTube has
      * no suitable recording, anything else when the companion could not answer.
      */
-    fun resolve(context: Context, track: Track, timeoutMs: Long = 25_000L): Link {
+    /** @param urgent the song is wanted now (not look-ahead): it goes ahead of prefetch work. */
+    fun resolve(context: Context, track: Track, timeoutMs: Long = 25_000L, urgent: Boolean = true): Link {
         val target = messenger(context)
         val rid = ids.incrementAndGet()
         val done = CountDownLatch(1)
@@ -99,6 +100,8 @@ object YouTubeCompanion {
                 putString("artist", track.artist)
                 putInt("durationSec", (track.durationMs / 1000).toInt())
                 track.youtubeId?.let { putString("videoId", it) }
+                putBoolean("urgent", urgent)
+                putLong("deadline", System.currentTimeMillis() + timeoutMs)
             }
             replyTo = replyMessenger
         }

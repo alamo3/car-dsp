@@ -90,7 +90,7 @@ object MediaCache {
         io.execute {
             try {
                 val resolvedUrl = url ?: runCatching {
-                    TrackResolver.resolve(app, track, { }, { false }, waitMs).url
+                    TrackResolver.resolve(app, track, { }, { false }, waitMs, urgent = false).url
                 }.getOrNull()
                 if (resolvedUrl == null) {
                     DLog.i(TAG, "skip ${track.title}: no stream URL")
@@ -145,7 +145,7 @@ object MediaCache {
                 label = track.title,
                 // The addon's links are short-lived tickets: ask for a new one if this one lapses.
                 refreshUrl = {
-                    runCatching { TrackResolver.resolve(app, track, { }, { false }, 20_000L).url }.getOrNull()
+                    runCatching { TrackResolver.resolve(app, track, { }, { false }, 20_000L, urgent = false).url }.getOrNull()
                 },
                 log = { DLog.i(TAG, it) },
             )

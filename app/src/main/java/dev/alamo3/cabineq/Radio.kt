@@ -252,11 +252,13 @@ object Radio {
 
         // Now and then, a step further out (more often when exploring has been going well).
         val rate = session.exploreRate(level)
+        // Newest anchor first; if its ring is used up (all queued or not on Nebula), the next.
         val explored = if (rnd.nextFloat() < rate) {
-            val out = explorePool(context, session.newestAnchor())
-            if (out == null) null
-            else choose(rank(context, out, exclude, sessionArtists, currentArtist, artist, session), MAX_EXPLORE_TRIES)
-                .also { if (it == null) DLog.i(TAG, "explore: nothing playable around ${session.newestAnchor()}, a familiar pick instead") }
+            session.anchors().asReversed().take(2).firstNotNullOfOrNull { a ->
+                explorePool(context, a)?.let { out ->
+                    choose(rank(context, out, exclude, sessionArtists, currentArtist, artist, session), MAX_EXPLORE_TRIES)
+                }
+            }.also { if (it == null) DLog.i(TAG, "explore: nothing playable further out, a familiar pick instead") }
         } else null
         val chosen = explored ?: choose(ranked, MAX_MATCH_TRIES) ?: return null
         val best = chosen.first
@@ -409,6 +411,19 @@ object Radio {
     private fun readyCopy(t: Track): Track? {
         if (t.sourceId != null || t.streamUrl != null) return t
         return matched[key(t)]
+    }
+
+    /**
+     * A matched copy that turned out unplayable (Nebula 404s it, or has no copy): forget the match
+     * and write the song off like any other miss, so the radio stops queuing a song that fails.
+     */
+    fun forgetMatch(copy: Track) {
+        val id = copy.sourceId ?: return
+        val gone = synchronized(matched) { matched.entries.filter { it.value.sourceId == id }.map { it.key } }
+        if (gone.isEmpty()) return
+        val now = System.currentTimeMillis()
+        gone.forEach { matched.remove(it); unmatched[it] = now }
+        DLog.i(TAG, "forgot the Nebula match for \"${copy.title}\": it no longer plays")
     }
 
     /** Stores a match; the addon's copy plays, the discovered cover is kept if it has none. */

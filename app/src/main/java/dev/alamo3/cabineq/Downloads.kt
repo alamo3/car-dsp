@@ -164,7 +164,7 @@ object Downloads {
                 DLog.i(TAG, "kept cached \"${track.title}\"")
                 return
             }
-            val url = TrackResolver.resolve(app, track, { }, { false }, RESOLVE_WAIT_MS).url
+            val url = TrackResolver.resolve(app, track, { }, { false }, RESOLVE_WAIT_MS, urgent = false).url
             val size = MediaCache.downloadTo(target, url, MAX_FILE_BYTES, track.title)
             if (size > 0) DLog.i(TAG, "downloaded \"${track.title}\" (${size / 1024} kB)")
             else synchronized(lock) { failed[track.mediaId] = "Couldn't download “${track.title}”" }

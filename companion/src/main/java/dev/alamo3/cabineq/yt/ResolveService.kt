@@ -25,7 +25,9 @@ import java.util.concurrent.Executors
  * Only CabinEQ is answered: the calling app's package is checked on every request.
  */
 class ResolveService : Service() {
-    private val pool = Executors.newFixedThreadPool(3) { r -> Thread(r, "CabinEQYt-Resolve").apply { isDaemon = true } }
+    // The song someone is waiting for never queues behind look-ahead work: separate lanes.
+    private val pool = Executors.newFixedThreadPool(2) { r -> Thread(r, "CabinEQYt-Resolve").apply { isDaemon = true } }
+    private val prefetchPool = Executors.newFixedThreadPool(2) { r -> Thread(r, "CabinEQYt-Prefetch").apply { isDaemon = true } }
 
     private val handler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
@@ -37,7 +39,17 @@ class ResolveService : Service() {
                 replyTo?.let { send(it, Bundle().apply { putInt("rid", data.getInt("rid", -1)); putBoolean("ok", false); putString("error", "not allowed") }) }
                 return
             }
-            pool.execute { work(what, data, replyTo) }
+            val lane = if (what == 1 && !data.getBoolean("urgent", true)) prefetchPool else pool
+            lane.execute {
+                // CabinEQ stopped waiting (it gives up after its own timeout): don't spend a
+                // yt-dlp run on an answer nobody will read, while newer requests queue behind it.
+                val deadline = data.getLong("deadline", 0L)
+                if (deadline > 0 && System.currentTimeMillis() > deadline) {
+                    Log.i(TAG, "dropped an expired request for \"${data.getString("title")}\"")
+                    return@execute
+                }
+                work(what, data, replyTo)
+            }
         }
     }
 

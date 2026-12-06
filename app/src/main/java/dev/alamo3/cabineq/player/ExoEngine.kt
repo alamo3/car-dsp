@@ -488,7 +488,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
             .build()
         val built = ExoPlayer.Builder(context, renderers)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSources()))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSources()).setLoadErrorHandlingPolicy(retryPolicy))
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -1041,10 +1041,10 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         } catch (e: IOException) {
             if (e is InterruptedIOException) throw e
             // Kept as the cause: the connection checks look through it.
-            throw IOException(SourceTrouble.of(e).describe(e), e)
+            throw SourceUnavailable(SourceTrouble.of(e).describe(e), e)
         } catch (e: Exception) {
             // e.g. "Couldn't find it on Nebula": a load error, so the player moves on, saying why.
-            throw IOException(SourceTrouble.of(e).describe(e), e)
+            throw SourceUnavailable(SourceTrouble.of(e).describe(e), e)
         }
         link.quality?.let { q ->
             qualities[key] = q
@@ -1052,6 +1052,26 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         }
         val out = spec.withUri(Uri.parse(link.url))
         return if (link.headers.isEmpty()) out else out.withAdditionalHeaders(link.headers)
+    }
+
+    /** Neither source could give a link for the song (not a dropped connection mid-stream). */
+    class SourceUnavailable(message: String, cause: Throwable) : IOException(message, cause)
+
+    /**
+     * Media3 retries a failed load several times with growing pauses. For a dropped connection
+     * that is right; for a song no source has, every retry is another Nebula lookup and a 25 s
+     * YouTube wait — one such song held the player for almost four minutes. Those get one more
+     * try at most when the cause may be passing (a timeout), none when the song isn't there.
+     */
+    private val retryPolicy = object : androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy() {
+        override fun getRetryDelayMsFor(info: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            var c: Throwable? = info.exception
+            while (c != null && c !is SourceUnavailable) c = c.cause
+            val unavailable = c as? SourceUnavailable ?: return super.getRetryDelayMsFor(info)
+            val m = unavailable.message.orEmpty().lowercase()
+            val missing = listOf("404", "no playable copy", "couldn't find", "not found", "isn't on").any { it in m }
+            return if (!missing && info.errorCount <= 1) 1_500L else androidx.media3.common.C.TIME_UNSET
+        }
     }
 
     /** Local files straight from disk; everything else through the cache and the resolver. */
@@ -1208,7 +1228,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         if (!checking.add(key)) return
         checkPool.execute {
             try {
-                val resolved = TrackResolver.resolve(context, track, { }, { false }, 20_000L, waitIfPending = false)
+                val resolved = TrackResolver.resolve(context, track, { }, { false }, 20_000L, waitIfPending = false, urgent = false)
                 links[key] = Link(resolved.url, resolved.quality, SystemClock.elapsedRealtime(), resolved.headers, resolved.via)
                 resolved.quality?.let { qualities[key] = it }
                 if (bringBack) main.post { bringForward(key, track) } else main.post { prefetchIfNear(key, track) }

@@ -83,8 +83,52 @@ object TrackResolver {
         maxWaitMs: Long = 5 * 60_000L,
         /** False: throw [dev.alamo3.cabineq.addon.AddonNotReady] when the source is still caching. */
         waitIfPending: Boolean = true,
+        /** False for look-ahead and downloads: they wait behind the song being played. */
+        urgent: Boolean = true,
     ): Resolved {
         track.streamUrl?.let { return Resolved(it) }
+        if (track.source != Track.Source.ADDON) return resolveInner(context, track, onNote, isCancelled, maxWaitMs, waitIfPending, urgent)
+        // A song neither source could play a moment ago: look-ahead does not ask again and again
+        // (each ask is a Nebula lookup and a yt-dlp run, and they crowded out the songs that
+        // could play). The song itself, when it comes up, still tries.
+        if (!urgent) failedUntil[track.mediaId]?.let { until ->
+            if (SystemClock.elapsedRealtime() < until) throw IllegalStateException("“${track.title}” couldn't be played a moment ago")
+        }
+        try {
+            return resolveInner(context, track, onNote, isCancelled, maxWaitMs, waitIfPending, urgent)
+                .also { failedUntil.remove(track.mediaId); failures.remove(track.mediaId) }
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: dev.alamo3.cabineq.addon.AddonNotReady) {
+            throw e
+        } catch (e: Exception) {
+            if (!isCancelled()) {
+                val n = (failures[track.mediaId] ?: 0) + 1
+                failures[track.mediaId] = n
+                // 2 minutes, then 10, then 30: a source that is down for a moment gets retried.
+                val backoff = when (n) { 1 -> 2 * 60_000L; 2 -> 10 * 60_000L; else -> 30 * 60_000L }
+                failedUntil[track.mediaId] = SystemClock.elapsedRealtime() + backoff
+                // A radio pick matched on Nebula earlier whose copy is gone: never offered again.
+                if ((e as? dev.alamo3.cabineq.addon.AddonException)?.status == 404 || (e.message ?: "").contains("no playable copy", ignoreCase = true)) {
+                    Radio.forgetMatch(track)
+                }
+            }
+            throw e
+        }
+    }
+
+    private val failedUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val failures = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private fun resolveInner(
+        context: Context,
+        track: Track,
+        onNote: (String?) -> Unit,
+        isCancelled: () -> Boolean,
+        maxWaitMs: Long,
+        waitIfPending: Boolean,
+        urgent: Boolean,
+    ): Resolved {
         val settings = Settings(context)
         return when (track.source) {
             Track.Source.ADDON -> {
@@ -93,19 +137,19 @@ object TrackResolver {
                 val youtube = YouTubeCompanion.usable(context)
                 // A song picked from YouTube's own results: that video, Nebula only if it fails.
                 if (track.youtubeId != null && YouTubeCompanion.installed(context)) {
-                    fromYouTube(context, track, onNote)?.let { return it }
+                    fromYouTube(context, track, onNote, urgent)?.let { return it }
                     if (link.isBlank()) throw IllegalStateException("YouTube couldn't play “${track.title}”")
                 }
                 if (link.isBlank()) {
                     // No Nebula: YouTube alone, when the companion is there.
-                    if (youtube) fromYouTube(context, track, onNote)?.let { return it }
+                    if (youtube) fromYouTube(context, track, onNote, urgent)?.let { return it }
                     throw IllegalStateException("Connect Nebula in Settings to play this")
                 }
                 // YouTube first, when chosen: Nebula only if YouTube has nothing.
                 if (youtube && settings.youtubeSource == Settings.YOUTUBE_FIRST) {
-                    fromYouTube(context, track, onNote)?.let { return it }
+                    fromYouTube(context, track, onNote, urgent)?.let { return it }
                 }
-                if (youtube) return race(context, link, track, onNote, isCancelled, maxWaitMs, waitIfPending)
+                if (youtube) return race(context, link, track, onNote, isCancelled, maxWaitMs, waitIfPending, urgent)
                 fromNebula(context, link, track, onNote, isCancelled, maxWaitMs, waitIfPending)
             }
             Track.Source.TORBOX -> {
@@ -137,10 +181,11 @@ object TrackResolver {
         isCancelled: () -> Boolean,
         maxWaitMs: Long,
         waitIfPending: Boolean,
+        urgent: Boolean = true,
     ): Resolved {
         val outcome = SourceRace<Resolved>(racers, HEAD_START_MS).run(
             primary = { fromNebula(context, link, track, onNote, isCancelled, maxWaitMs, waitIfPending = false) },
-            secondary = { fromYouTube(context, track, onNote) },
+            secondary = { fromYouTube(context, track, onNote, urgent) },
             isCancelled = isCancelled,
             onPrimaryError = { e ->
                 DLog.i("CabinEQ/Resolve", "\"${track.title}\": Nebula ${dev.alamo3.cabineq.player.SourceTrouble.of(e).describe(e)}")
@@ -160,14 +205,16 @@ object TrackResolver {
     }
 
     /** YouTube through the companion; null when it has no suitable recording or fails. */
-    private fun fromYouTube(context: Context, track: Track, onNote: (String?) -> Unit): Resolved? {
+    private fun fromYouTube(context: Context, track: Track, onNote: (String?) -> Unit, urgent: Boolean = true): Resolved? {
         onNote("Finding it on YouTube…")
         return try {
-            val l = YouTubeCompanion.resolve(context, track)
+            val l = YouTubeCompanion.resolve(context, track, urgent = urgent)
             Resolved(l.url, l.quality, l.headers, via = "YouTube")
                 .also { linkCache[track.mediaId] = Cached(it.url, it.quality, SystemClock.elapsedRealtime(), it.headers, it.via) }
+        } catch (e: InterruptedException) {
+            null                                    // Nebula won the race: not a failure
         } catch (e: Exception) {
-            DLog.i("CabinEQ/Resolve", "\"${track.title}\": YouTube ${e.message}")
+            DLog.i("CabinEQ/Resolve", "\"${track.title}\": YouTube ${e.message ?: e.javaClass.simpleName}")
             null
         }
     }
