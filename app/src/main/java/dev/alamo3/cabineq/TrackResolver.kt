@@ -94,14 +94,27 @@ object TrackResolver {
         if (!urgent) failedUntil[track.mediaId]?.let { until ->
             if (SystemClock.elapsedRealtime() < until) throw IllegalStateException("“${track.title}” couldn't be played a moment ago")
         }
+        // The same song already being looked up (usually by look-ahead, moments before it is
+        // needed): wait for that answer instead of starting a second Nebula lookup and yt-dlp run
+        // alongside it. One song was resolved twice in parallel, ~20 s each, while the player hung.
+        val mine = java.util.concurrent.CompletableFuture<Resolved>()
+        val running = inFlight.putIfAbsent(track.mediaId, mine)
+        if (running != null) {
+            joinRunning(running, isCancelled)?.let { return it }
+            // It failed (e.g. look-ahead doesn't wait for TorBox): try ourselves, our own way.
+            return resolve(context, track, onNote, isCancelled, maxWaitMs, waitIfPending, urgent)
+        }
         try {
             return resolveInner(context, track, onNote, isCancelled, maxWaitMs, waitIfPending, urgent)
-                .also { failedUntil.remove(track.mediaId); failures.remove(track.mediaId) }
+                .also { failedUntil.remove(track.mediaId); failures.remove(track.mediaId); mine.complete(it) }
         } catch (e: InterruptedException) {
+            mine.completeExceptionally(e)
             throw e
         } catch (e: dev.alamo3.cabineq.addon.AddonNotReady) {
+            mine.completeExceptionally(e)
             throw e
         } catch (e: Exception) {
+            mine.completeExceptionally(e)
             if (!isCancelled()) {
                 val n = (failures[track.mediaId] ?: 0) + 1
                 failures[track.mediaId] = n
@@ -114,6 +127,27 @@ object TrackResolver {
                 }
             }
             throw e
+        } finally {
+            inFlight.remove(track.mediaId, mine)
+        }
+    }
+
+    /** Lookups in progress, by song: a second ask for the same song shares the first one's answer. */
+    private val inFlight = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Resolved>>()
+
+    /** The running lookup's answer, or null if it failed; gives up when [isCancelled]. */
+    private fun joinRunning(running: java.util.concurrent.CompletableFuture<Resolved>, isCancelled: () -> Boolean): Resolved? {
+        while (true) {
+            if (isCancelled() || Thread.currentThread().isInterrupted) throw InterruptedException("cancelled")
+            try {
+                return running.get(250, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (e: java.util.concurrent.TimeoutException) {
+                // still running
+            } catch (e: java.util.concurrent.ExecutionException) {
+                return null
+            } catch (e: java.util.concurrent.CancellationException) {
+                return null
+            }
         }
     }
 
