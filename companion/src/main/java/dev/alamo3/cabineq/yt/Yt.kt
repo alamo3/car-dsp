@@ -32,6 +32,8 @@ object Yt {
         val channel: String,
         val durationSec: Int,
         val quality: String,
+        /** How long the yt-dlp run itself took (ms). */
+        val ytMs: Long = 0,
     )
 
     class NotFound(message: String) : Exception(message)
@@ -82,8 +84,22 @@ object Yt {
     private const val ERROR_CHECK_GAP_MS = 20 * 60_000L
     private const val DAY_MS = 24 * 3600_000L
 
+    private val lastErr = ThreadLocal<String?>()
+
+    /** yt-dlp's warnings from the last run on this thread (e.g. why it was slow), short. */
+    fun lastWarning(): String? = lastErr.get()?.lineSequence()
+        ?.filter { "WARNING" in it }?.map { it.removePrefix("WARNING: ").trim() }?.distinct()?.toList()
+        ?.takeLast(2)?.joinToString(" | ")?.take(300)?.ifBlank { null }
+
     private fun run(req: YoutubeDLRequest): String =
-        ytLock.readLock().let { l -> l.lock(); try { YoutubeDL.getInstance().execute(req).out } finally { l.unlock() } }
+        ytLock.readLock().let { l ->
+            l.lock()
+            try {
+                val r = YoutubeDL.getInstance().execute(req)
+                lastErr.set(r.err)
+                r.out
+            } finally { l.unlock() }
+        }
 
     /**
      * yt-dlp failed in a way that says it is out of date: update it now (not at most once a day)
@@ -346,8 +362,11 @@ object Yt {
         req.addOption("-f", "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio")
         req.addOption("--dump-single-json")
         req.addOption("--no-playlist")
-        req.addOption("--no-warnings")
+        // Warnings go to stderr (not the JSON) and say why a run is slow: kept for the log.
+        val t0 = System.currentTimeMillis()
+        lastErr.set(null)
         val o = JSONObject(run(req))
+        val ytMs = System.currentTimeMillis() - t0
         // With a single format chosen, its fields are on the top level; otherwise in requested_formats.
         val f = o.optJSONArray("requested_formats")?.optJSONObject(0) ?: o
         val url = f.optString("url").takeIf { it.startsWith("http") }
@@ -366,6 +385,7 @@ object Yt {
             channel = o.optString("channel").ifBlank { o.optString("uploader") },
             durationSec = o.optDouble("duration", 0.0).toInt(),
             quality = "YouTube · " + codec.uppercase(Locale.ROOT) + if (abr > 0) " $abr kbps" else "",
+            ytMs = ytMs,
         )
     }
 }

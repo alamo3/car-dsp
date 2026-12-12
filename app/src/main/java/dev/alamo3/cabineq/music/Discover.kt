@@ -140,7 +140,34 @@ object Discover {
         )
     }
 
+    // Deezer allows about 50 requests per 5 seconds; exploration and anchor pools in parallel
+    // went past it ("Quota limit exceeded") and the radio stalled building its list. Requests
+    // are spaced to at most 8 a second, and one refused for quota is retried after a pause.
+    private val gate = Any()
+    @Volatile private var nextSlot = 0L
+    private const val MIN_GAP_MS = 125L
+
+    private fun waitTurn() {
+        val wait = synchronized(gate) {
+            val now = System.currentTimeMillis()
+            val at = maxOf(now, nextSlot)
+            nextSlot = at + MIN_GAP_MS
+            at - now
+        }
+        if (wait > 0) Thread.sleep(wait)
+    }
+
     private fun get(path: String): JSONObject? {
+        val first = getOnce(path)
+        if (first !== QUOTA) return first
+        Thread.sleep(1500)
+        return getOnce(path).takeIf { it !== QUOTA }
+    }
+
+    private val QUOTA = JSONObject()
+
+    private fun getOnce(path: String): JSONObject? {
+        waitTurn()
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(API + path).openConnection() as HttpURLConnection).apply {
@@ -156,6 +183,7 @@ object Discover {
             // Deezer reports errors (quota, bad id) as 200 with an "error" object.
             o.optJSONObject("error")?.let {
                 DLog.w(TAG, "GET $path -> ${it.optString("type")}: ${it.optString("message")}")
+                if (it.optInt("code") == 4 || "quota" in it.optString("message").lowercase()) return QUOTA
                 return null
             }
             o

@@ -124,7 +124,10 @@ object YouTubeCompanion {
         }
         val headers = HashMap<String, String>()
         a.getBundle("headers")?.let { h -> h.keySet().forEach { k -> h.getString(k)?.let { headers[k] = it } } }
-        DLog.i(TAG, "\"${track.title}\" -> ${a.getString("videoId")} (${a.getString("channel")}) in ${System.currentTimeMillis() - started} ms")
+        DLog.i(TAG, "\"${track.title}\" -> ${a.getString("videoId")} (${a.getString("channel")}) in ${System.currentTimeMillis() - started} ms" +
+            (if (urgent) "" else " (ahead)") +
+            (a.getLong("ytMs", 0L).takeIf { it > 0 }?.let { ", yt-dlp $it ms" } ?: "") +
+            (a.getString("warn")?.takeIf { it.isNotBlank() }?.let { "; yt-dlp: $it" } ?: ""))
         return Link(a.getString("url")!!, headers, a.getString("quality") ?: "YouTube", a.getString("videoId").orEmpty())
     }
 

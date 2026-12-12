@@ -81,7 +81,9 @@ object TrackResolver {
         if (hasYouTubeAhead(track)) return true
         if (failedUntil[track.mediaId]?.let { SystemClock.elapsedRealtime() < it } == true) return false
         return try {
-            val l = YouTubeCompanion.resolve(context, track, urgent = false)
+            // Nobody is waiting for this one: give yt-dlp time (it takes ~20 s on a phone now),
+            // rather than timing out at 25 s and throwing the finished work away.
+            val l = YouTubeCompanion.resolve(context, track, timeoutMs = 90_000L, urgent = false)
             youtubeAhead[track.mediaId] = Cached(l.url, l.quality, SystemClock.elapsedRealtime(), l.headers, "YouTube")
             true
         } catch (e: InterruptedException) {

@@ -27,7 +27,9 @@ import java.util.concurrent.Executors
 class ResolveService : Service() {
     // The song someone is waiting for never queues behind look-ahead work: separate lanes.
     private val pool = Executors.newFixedThreadPool(2) { r -> Thread(r, "CabinEQYt-Resolve").apply { isDaemon = true } }
-    private val prefetchPool = Executors.newFixedThreadPool(2) { r -> Thread(r, "CabinEQYt-Prefetch").apply { isDaemon = true } }
+    private val prefetchPool = Executors.newFixedThreadPool(1) { r -> Thread(r, "CabinEQYt-Prefetch").apply { isDaemon = true } }
+    /** Urgent requests running: look-ahead holds back meanwhile (yt-dlp runs compete for the CPU). */
+    private val urgentRunning = java.util.concurrent.atomic.AtomicInteger()
 
     private val handler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
@@ -39,8 +41,15 @@ class ResolveService : Service() {
                 replyTo?.let { send(it, Bundle().apply { putInt("rid", data.getInt("rid", -1)); putBoolean("ok", false); putString("error", "not allowed") }) }
                 return
             }
-            val lane = if (what == 1 && !data.getBoolean("urgent", true)) prefetchPool else pool
+            val prefetch = what == 1 && !data.getBoolean("urgent", true)
+            val lane = if (prefetch) prefetchPool else pool
             lane.execute {
+                val deadline0 = data.getLong("deadline", 0L)
+                if (prefetch) {
+                    // The song someone is waiting for goes first, with the CPU to itself.
+                    while (urgentRunning.get() > 0 && (deadline0 == 0L || System.currentTimeMillis() < deadline0)) Thread.sleep(200)
+                } else if (what == 1) urgentRunning.incrementAndGet()
+                try {
                 // CabinEQ stopped waiting (it gives up after its own timeout): don't spend a
                 // yt-dlp run on an answer nobody will read, while newer requests queue behind it.
                 val deadline = data.getLong("deadline", 0L)
@@ -49,6 +58,9 @@ class ResolveService : Service() {
                     return@execute
                 }
                 work(what, data, replyTo)
+                } finally {
+                    if (!prefetch && what == 1) urgentRunning.decrementAndGet()
+                }
             }
         }
     }
@@ -75,6 +87,8 @@ class ResolveService : Service() {
             reply.putString("title", r.title)
             reply.putString("channel", r.channel)
             reply.putInt("durationSec", r.durationSec)
+            reply.putLong("ytMs", r.ytMs)
+            Yt.lastWarning()?.let { reply.putString("warn", it) }
             Log.i(TAG, "\"$title\" -> ${r.videoId} (${r.channel}, ${r.quality})")
         } catch (e: Exception) {
             reply.putBoolean("ok", false)

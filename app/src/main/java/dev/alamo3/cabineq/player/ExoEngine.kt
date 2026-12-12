@@ -151,8 +151,9 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
     private val checkPool = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "CabinEQ-Ahead").apply { isDaemon = true }
     }
-    // YouTube links far ahead, two at a time, in queue order (see [youtubeAhead]).
-    private val youtubePool = Executors.newFixedThreadPool(2) { r ->
+    // YouTube links far ahead, one at a time, in queue order (see [youtubeAhead]). yt-dlp is heavy
+    // on a phone: several at once slowed every run past the 25 s a waiting song allows.
+    private val youtubePool = Executors.newFixedThreadPool(1) { r ->
         Thread(r, "CabinEQ-YtAhead").apply { isDaemon = true }
     }
     private val youtubePending = ConcurrentHashMap.newKeySet<String>()
