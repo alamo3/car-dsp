@@ -826,6 +826,16 @@ class FilePlayer private constructor(private val context: Context) {
      */
     private fun reviseRadio(kind: Taste.Kind, track: Track, value: Float) {
         if (radioSeed == null) return
+        // A run of skips: the ~20 picks queued from the style being skipped would still play
+        // first. Clear them (the next one stays, it is likely loaded) so the jump is heard now.
+        if (Radio.wantsJump()) {
+            val (keys, from) = synchronized(eqLock) { queueKeys to currentIndex + 2 }
+            val old = (from until keys.size).map { keys[it] }.filter { it in radioKeys }
+            old.forEach { removeUpcoming(it); radioKeys.remove(it) }
+            DLog.i(TAG, "Radio: cleared ${old.size} upcoming picks after a run of skips")
+            extendRadioIfNeeded(force = true)
+            return
+        }
         val artist = Taste.artistKey(track.artist) ?: return
         val (keys, tracks, from) = synchronized(eqLock) { Triple(queueKeys, queue, currentIndex + 1 + RADIO_KEEP) }
         val mine = (from until keys.size)

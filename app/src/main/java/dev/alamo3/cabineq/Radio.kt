@@ -134,6 +134,9 @@ object Radio {
         }
     }
 
+    /** The session wants to leave its neighbourhood (a run of early skips). */
+    fun wantsJump(): Boolean = session?.wantsJump() == true
+
     /**
      * Somewhere else entirely, after a run of skips: an artist the listener plays a lot who is not
      * part of the neighbourhood being skipped (not an anchor, not in its pools, not skipped
