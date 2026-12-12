@@ -72,6 +72,9 @@ object Discover {
 
     fun top(artistId: Long, limit: Int = 5): List<Track> = tracks("/artist/$artistId/top?limit=$limit")
 
+    /** What is popular now, across styles: the last resort for "something else entirely". */
+    fun chart(limit: Int = 50): List<Track> = tracks("/chart/0/tracks?limit=$limit")
+
     /** [top] for several artists at once, in parallel; failures are just missing. */
     fun topOf(artists: List<SimilarArtist>, perArtist: Int): List<Track> {
         if (artists.isEmpty()) return emptyList()

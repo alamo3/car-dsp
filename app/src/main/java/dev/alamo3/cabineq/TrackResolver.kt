@@ -58,6 +58,38 @@ object TrackResolver {
     /** A link that failed must not be handed out again. */
     fun forget(track: Track) {
         linkCache.remove(track.mediaId)
+        youtubeAhead.remove(track.mediaId)
+    }
+
+    /**
+     * YouTube links fetched ahead of time, apart from [linkCache]: a link waiting here does not
+     * make the song play from YouTube — Nebula still gets its head start and its copy wins when
+     * it has one. It only means that when YouTube is needed, it answers at once.
+     */
+    private val youtubeAhead = ConcurrentHashMap<String, Cached>()
+    /** Refetched when older than this (YouTube's links last about 6 hours). */
+    private const val YOUTUBE_AHEAD_FRESH_MS = 4 * 3600_000L
+
+    fun hasYouTubeAhead(track: Track): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        return youtubeAhead[track.mediaId]?.let { now - it.at < YOUTUBE_AHEAD_FRESH_MS } == true ||
+            linkCache[track.mediaId]?.let { it.via == "YouTube" && now - it.at < YOUTUBE_AHEAD_FRESH_MS } == true
+    }
+
+    /** Fetches and keeps a YouTube link for [track] for later (look-ahead). False if it has none. */
+    fun prefetchYouTube(context: Context, track: Track): Boolean {
+        if (hasYouTubeAhead(track)) return true
+        if (failedUntil[track.mediaId]?.let { SystemClock.elapsedRealtime() < it } == true) return false
+        return try {
+            val l = YouTubeCompanion.resolve(context, track, urgent = false)
+            youtubeAhead[track.mediaId] = Cached(l.url, l.quality, SystemClock.elapsedRealtime(), l.headers, "YouTube")
+            true
+        } catch (e: InterruptedException) {
+            false
+        } catch (e: Exception) {
+            DLog.i("CabinEQ/Resolve", "\"${track.title}\": YouTube ahead ${e.message ?: e.javaClass.simpleName}")
+            false
+        }
     }
 
     /**
@@ -240,6 +272,11 @@ object TrackResolver {
 
     /** YouTube through the companion; null when it has no suitable recording or fails. */
     private fun fromYouTube(context: Context, track: Track, onNote: (String?) -> Unit, urgent: Boolean = true): Resolved? {
+        // Fetched ahead of time: no lookup at all.
+        youtubeAhead[track.mediaId]?.takeIf { SystemClock.elapsedRealtime() - it.at < YOUTUBE_TTL_MS }?.let { c ->
+            return Resolved(c.url, c.quality, c.headers, via = "YouTube")
+                .also { linkCache[track.mediaId] = c }
+        }
         onNote("Finding it on YouTube…")
         return try {
             val l = YouTubeCompanion.resolve(context, track, urgent = urgent)

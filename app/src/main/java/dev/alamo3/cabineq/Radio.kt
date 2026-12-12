@@ -135,6 +135,48 @@ object Radio {
     }
 
     /**
+     * Somewhere else entirely, after a run of skips: an artist the listener plays a lot who is not
+     * part of the neighbourhood being skipped (not an anchor, not in its pools, not skipped
+     * tonight). If their whole library is that one style, today's chart instead.
+     */
+    private fun jump(
+        context: Context,
+        s: RadioSession,
+        neighbourhood: List<Candidate>,
+        exclude: Set<String>,
+        choose: (List<Candidate>, Int) -> Pair<Pair<Candidate, Float>, Track>?,
+    ): Pair<Pair<Candidate, Float>, Track>? {
+        val near = neighbourhood.mapNotNull { primaryArtist(it.track.artist)?.lowercase() }.toHashSet() +
+            s.anchors().map { it.lowercase() }
+        val away = Taste.profile(context).topArtists(30)
+            .mapNotNull { primaryArtist(it.first) }
+            .filter { it.lowercase() !in near && s.artistMood(it) >= 0f }
+            .take(12)
+            .shuffled(rnd)
+        for (a in away.take(3)) {
+            val pool = poolFor(context, a)?.map { Candidate(it.track, it.source, a) } ?: continue
+            val got = choose(pool, MAX_EXPLORE_TRIES) ?: continue
+            s.jumpTo(a)
+            DLog.i(TAG, "session: ${RadioSession.JUMP_AFTER_SKIPS}+ skips in a row, jumping to $a; anchors ${s.anchors()}")
+            return got
+        }
+        val chart = runCatching { Discover.chart() }.getOrDefault(emptyList())
+            .filter { t -> primaryArtist(t.artist)?.lowercase() !in near && identity(t).none { it in exclude } }
+            .map { Candidate(it, "explore", primaryArtist(it.artist)) }
+        val got = if (chart.isEmpty()) null else choose(chart.shuffled(rnd), MAX_EXPLORE_TRIES)
+        if (got != null) {
+            DLog.i(TAG, "session: skips in a row and no favourites outside this style; trying the chart")
+            // The chart song's artist leads if it lands: the session follows from there.
+            got.first.first.anchor?.let { s.jumpTo(it) }
+        } else {
+            // Don't try again on every pick (each try is several lookups): after the next skips.
+            s.clearStreak()
+            DLog.i(TAG, "session: wanted to jump, found nothing playable elsewhere")
+        }
+        return got
+    }
+
+    /**
      * Further out from [artist]: artists similar to its similar artists, minus the first ring.
      * Deezer's "similar" stays inside one style; two steps out is where the radio finds a
      * neighbouring one. Cached like a pool.
@@ -250,17 +292,24 @@ object Radio {
             return null
         }
 
+        // Skipped several in a row: the whole neighbourhood is wrong for now. Leave it for one of
+        // the listener's other favourites — reshuffling inside it is what kept the radio stuck.
+        val jumped = if (session.wantsJump()) {
+            jump(context, session, candidates, exclude) { list, tries ->
+                choose(rank(context, list, exclude, sessionArtists, currentArtist, artist, session), tries)
+            }
+        } else null
         // Now and then, a step further out (more often when exploring has been going well).
         val rate = session.exploreRate(level)
         // Newest anchor first; if its ring is used up (all queued or not on Nebula), the next.
-        val explored = if (rnd.nextFloat() < rate) {
+        val explored = if (jumped == null && rnd.nextFloat() < rate) {
             session.anchors().asReversed().take(2).firstNotNullOfOrNull { a ->
                 explorePool(context, a)?.let { out ->
                     choose(rank(context, out, exclude, sessionArtists, currentArtist, artist, session), MAX_EXPLORE_TRIES)
                 }
             }.also { if (it == null) DLog.i(TAG, "explore: nothing playable further out, a familiar pick instead") }
         } else null
-        val chosen = explored ?: choose(ranked, MAX_MATCH_TRIES) ?: return null
+        val chosen = jumped ?: explored ?: choose(ranked, MAX_MATCH_TRIES) ?: return null
         val best = chosen.first
         val track: Track? = chosen.second
         val t = track ?: return null

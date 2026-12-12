@@ -30,6 +30,10 @@ class RadioSession(seedArtist: String, private val now: () -> Long = System::cur
 
     private class Mood(var value: Float, var at: Long)
 
+    /** Early skips in a row (any pick); a play-through or like resets it. */
+    @Volatile var skipStreak = 0
+        private set
+
     /** Anchors, oldest first (display names). */
     private val anchorList = ArrayList<String>().apply { add(seedArtist) }
     private val moods = HashMap<String, Mood>()
@@ -82,16 +86,25 @@ class RadioSession(seedArtist: String, private val now: () -> Long = System::cur
         when (kind) {
             Taste.Kind.SKIP -> {
                 val early = value < RadioRevision.EARLY_SKIP
+                if (early) skipStreak++
                 anchor?.let { nudge("a:" + it.lowercase(), if (early) -1.0f else -0.3f) }
                 artist?.let { nudge("r:" + it.lowercase(), if (early) -1.5f else -0.4f) }
-                if (explored) nudge("x", if (early) -1.0f else -0.3f)
+                // Skipping what the radio has been playing is a reason to look elsewhere, not to
+                // stay closer: familiar skips raise exploration. A skipped exploration lowers it,
+                // but less — one miss further out shouldn't shut the door.
+                if (explored) nudge("x", if (early) -0.6f else -0.2f)
+                else nudge("x", if (early) 0.6f else 0.2f)
+                if (early) pruneAnchors()
             }
             Taste.Kind.DISLIKE -> {
+                skipStreak++
                 anchor?.let { nudge("a:" + it.lowercase(), -1.5f) }
                 artist?.let { nudge("r:" + it.lowercase(), -3f) }
-                if (explored) nudge("x", -1.5f)
+                if (explored) nudge("x", -1.0f) else nudge("x", 0.8f)
+                pruneAnchors()
             }
             Taste.Kind.COMPLETE, Taste.Kind.LIKE -> {
+                skipStreak = 0
                 val strength = if (kind == Taste.Kind.LIKE) 1.0f else 0.5f
                 anchor?.let { nudge("a:" + it.lowercase(), strength) }
                 artist?.let { nudge("r:" + it.lowercase(), strength) }
@@ -102,6 +115,33 @@ class RadioSession(seedArtist: String, private val now: () -> Long = System::cur
             else -> {}
         }
         return null
+    }
+
+    /**
+     * Skipped so much in a row that the whole neighbourhood is wrong right now: the radio should
+     * leave it, not reshuffle it. Every anchor can be the same style, so skips alone only
+     * reorder songs within it; this is the way out.
+     */
+    fun wantsJump(): Boolean = skipStreak >= JUMP_AFTER_SKIPS
+
+    /** The radio jumped to [artist] (another of the listener's own favourites): it leads now. */
+    @Synchronized
+    fun jumpTo(artist: String) {
+        skipStreak = 0
+        anchorList.removeAll { it.equals(artist, ignoreCase = true) }
+        anchorList.add(artist)
+        // The neighbourhood that was being skipped goes, except one anchor to come back to.
+        while (anchorList.size > 2) anchorList.remove(anchorList.dropLast(1).minByOrNull { anchorMood(it) })
+        nudge("a:" + artist.lowercase(), 1f)
+    }
+
+    fun clearStreak() { skipStreak = 0 }
+
+    /** Drops anchors skipped well below zero (keeping at least one). */
+    private fun pruneAnchors() {
+        if (anchorList.size <= 1) return
+        val bad = anchorList.filter { anchorMood(it) < PRUNE_BELOW }
+        bad.forEach { if (anchorList.size > 1) anchorList.remove(it) }
     }
 
     /** Adds [artist] as the newest anchor; the least wanted one goes if there are too many. */
@@ -125,6 +165,10 @@ class RadioSession(seedArtist: String, private val now: () -> Long = System::cur
         const val MOOD_TAU_MS = 30 * 60_000f
         const val MOOD_CAP = 4f
         const val MAX_ANCHORS = 3
+        /** Early skips in a row after which the radio leaves the neighbourhood. */
+        const val JUMP_AFTER_SKIPS = 3
+        /** An anchor this far down (two early skips, about) is dropped. */
+        const val PRUNE_BELOW = -1.8f
         /** Familiar, balanced, adventurous: share of picks from further out. */
         val BASE_RATES = floatArrayOf(0.08f, 0.18f, 0.32f)
         /** Chance a played-through song becomes an anchor, by the same setting. */

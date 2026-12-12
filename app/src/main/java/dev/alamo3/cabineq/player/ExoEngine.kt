@@ -151,6 +151,12 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
     private val checkPool = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "CabinEQ-Ahead").apply { isDaemon = true }
     }
+    // YouTube links far ahead, two at a time, in queue order (see [youtubeAhead]).
+    private val youtubePool = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "CabinEQ-YtAhead").apply { isDaemon = true }
+    }
+    private val youtubePending = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var aheadFrom = 0
 
     /** The queue key of the song playing now; read by the loader threads (see [resolve]). */
     @Volatile private var currentKey: String? = null
@@ -1129,6 +1135,39 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
             probe(key, track, bringBack = false)
             if (index <= at + AHEAD_PREFETCH) startPrefetch(key, track)
         }
+        youtubeAhead(at)
+    }
+
+    /**
+     * YouTube links as far ahead as [AHEAD_YOUTUBE] songs. Nebula's look-ahead stays short (each
+     * ask can start a TorBox download, and TorBox's links last minutes), but a YouTube lookup
+     * starts no download and its link lasts hours, so the only limit is pace: two at a time, in
+     * queue order, never a burst that YouTube would take for a bot. A skip into any of these
+     * songs then finds its YouTube fallback waiting instead of a 20-second yt-dlp run.
+     */
+    private fun youtubeAhead(at: Int) {
+        if (!YouTubeCompanion.usable(context)) return
+        val p = player ?: return
+        aheadFrom = at
+        val now = SystemClock.elapsedRealtime()
+        for (index in at + 1..at + AHEAD_YOUTUBE) {
+            val key = keys.getOrNull(index) ?: break
+            val track = tracksByKey[key] ?: continue
+            if (track.source != Track.Source.ADDON || track.streamUrl != null) continue
+            if (p.getMediaItemAt(index).localConfiguration?.uri?.scheme != SCHEME) continue
+            if (links[key]?.fresh(now) == true) continue          // a link is already there
+            if (TrackResolver.hasYouTubeAhead(track) || !youtubePending.add(key)) continue
+            youtubePool.execute {
+                try {
+                    // The listener moved on (skipped far, or a new queue): this one can wait.
+                    if (index > aheadFrom && index <= aheadFrom + AHEAD_YOUTUBE) {
+                        TrackResolver.prefetchYouTube(context, track)
+                    }
+                } finally {
+                    youtubePending.remove(key)
+                }
+            }
+        }
     }
 
     /** A look-up just found [key] ready: if it is near enough to play, start downloading it. */
@@ -1318,6 +1357,8 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         /** How many songs ahead get their link looked up (which is what starts TorBox caching them). */
         private const val AHEAD_PROBE = 4
         private const val AHEAD_PROBE_YOUTUBE = 10
+        /** How far ahead YouTube links are fetched (about what the radio queues). */
+        private const val AHEAD_YOUTUBE = 20
         /** How many songs ahead are downloaded whole, ready before their turn. */
         private const val AHEAD_PREFETCH = 3
         /** How much of the next song is prepared and buffered while the current one plays. */

@@ -138,3 +138,44 @@ class RadioSessionTest {
         org.junit.Assert.assertTrue(session().exploreRate(2) > session().exploreRate(0))
     }
 }
+
+class RadioSessionSkipTest {
+    private var clock = 2_000_000_000L
+    private val familiar = RadioSession.Pick("Lipless", "Ross Quinn", explore = false)
+
+    @org.junit.Test fun `skipping familiar picks raises exploration`() {
+        val s = RadioSession("Lipless") { clock }
+        val base = s.exploreRate(1)
+        s.onSignal(Taste.Kind.SKIP, 0.05f, familiar, "Ross Quinn", 1, 1f)
+        org.junit.Assert.assertTrue(s.exploreRate(1) > base)
+    }
+
+    @org.junit.Test fun `three early skips in a row ask for a jump, a play-through resets`() {
+        val s = RadioSession("Lipless") { clock }
+        repeat(2) { s.onSignal(Taste.Kind.SKIP, 0.05f, familiar, "Ross Quinn", 1, 1f) }
+        org.junit.Assert.assertFalse(s.wantsJump())
+        s.onSignal(Taste.Kind.SKIP, 0.05f, familiar, "Ross Quinn", 1, 1f)
+        org.junit.Assert.assertTrue(s.wantsJump())
+        s.onSignal(Taste.Kind.COMPLETE, 1f, familiar, "Ross Quinn", 1, 1f)
+        org.junit.Assert.assertFalse(s.wantsJump())
+    }
+
+    @org.junit.Test fun `a jump leads and the skipped neighbourhood mostly goes`() {
+        val s = RadioSession("Lipless") { clock }
+        listOf("Praana", "Blonde Maze").forEach { s.onSignal(Taste.Kind.LIKE, 1f, null, it, 1, 0f) }
+        s.jumpTo("Fred again..")
+        org.junit.Assert.assertEquals("Fred again..", s.newestAnchor())
+        org.junit.Assert.assertTrue(s.anchors().size <= 2)
+    }
+
+    @org.junit.Test fun `an anchor skipped twice is dropped, one is always kept`() {
+        val s = RadioSession("Lipless") { clock }
+        s.onSignal(Taste.Kind.LIKE, 1f, null, "Praana", 1, 0f)
+        val p = RadioSession.Pick("Praana", "X", false)
+        repeat(2) { s.onSignal(Taste.Kind.SKIP, 0.05f, p, "X", 1, 1f) }
+        org.junit.Assert.assertTrue("Praana" !in s.anchors())
+        val solo = RadioSession("Lipless") { clock }
+        repeat(4) { solo.onSignal(Taste.Kind.SKIP, 0.05f, familiar, "Ross Quinn", 1, 1f) }
+        org.junit.Assert.assertEquals(listOf("Lipless"), solo.anchors())
+    }
+}
