@@ -87,7 +87,8 @@ object YouTubeCompanion {
      * no suitable recording, anything else when the companion could not answer.
      */
     /** @param urgent the song is wanted now (not look-ahead): it goes ahead of prefetch work. */
-    fun resolve(context: Context, track: Track, timeoutMs: Long = 25_000L, urgent: Boolean = true): Link {
+    // yt-dlp alone takes ~20 s on a phone now; 25 s left no room and threw finished work away.
+    fun resolve(context: Context, track: Track, timeoutMs: Long = 35_000L, urgent: Boolean = true): Link {
         val target = messenger(context)
         val rid = ids.incrementAndGet()
         val done = CountDownLatch(1)
@@ -126,7 +127,7 @@ object YouTubeCompanion {
         a.getBundle("headers")?.let { h -> h.keySet().forEach { k -> h.getString(k)?.let { headers[k] = it } } }
         DLog.i(TAG, "\"${track.title}\" -> ${a.getString("videoId")} (${a.getString("channel")}) in ${System.currentTimeMillis() - started} ms" +
             (if (urgent) "" else " (ahead)") +
-            (a.getLong("ytMs", 0L).takeIf { it > 0 }?.let { ", yt-dlp $it ms" } ?: "") +
+            (a.getLong("ytMs", 0L).takeIf { it > 0 }?.let { ", ${a.getString("path") ?: "yt-dlp"} $it ms" } ?: "") +
             (a.getString("warn")?.takeIf { it.isNotBlank() }?.let { "; yt-dlp: $it" } ?: ""))
         return Link(a.getString("url")!!, headers, a.getString("quality") ?: "YouTube", a.getString("videoId").orEmpty())
     }

@@ -32,8 +32,10 @@ object Yt {
         val channel: String,
         val durationSec: Int,
         val quality: String,
-        /** How long the yt-dlp run itself took (ms). */
+        /** How long the yt-dlp run (or the fast path) itself took (ms). */
         val ytMs: Long = 0,
+        /** "fast" (YouTube's player API) or "yt-dlp". */
+        val path: String = "yt-dlp",
     )
 
     class NotFound(message: String) : Exception(message)
@@ -210,7 +212,7 @@ object Yt {
      * [audio], and when yt-dlp's error says it is out of date: update it on the spot and try once
      * more. A song that simply isn't there, or a dropped connection, never triggers an update.
      */
-    private fun audioChecked(context: Context, id: String): Result = try {
+    private fun audioChecked(context: Context, id: String): Result = FastPath.audio(id) ?: try {
         audio(id)
     } catch (e: Exception) {
         val kind = Failure.of(e.message)

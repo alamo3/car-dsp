@@ -88,6 +88,7 @@ class ResolveService : Service() {
             reply.putString("channel", r.channel)
             reply.putInt("durationSec", r.durationSec)
             reply.putLong("ytMs", r.ytMs)
+            reply.putString("path", r.path)
             Yt.lastWarning()?.let { reply.putString("warn", it) }
             Log.i(TAG, "\"$title\" -> ${r.videoId} (${r.channel}, ${r.quality})")
         } catch (e: Exception) {
