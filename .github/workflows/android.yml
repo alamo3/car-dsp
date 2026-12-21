@@ -4,7 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Pushes to main test and build only. A release (GitHub release + Play internal track, which is
+  # what reaches the phone) is its own step: run this workflow by hand with "release" ticked,
+  # once the tests pass and the build has been looked at.
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish this build (GitHub release + Play internal track)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # needed to create releases
@@ -87,7 +95,7 @@ jobs:
           path: out/*.aab
 
       - name: Publish GitHub release
-        if: env.HAS_SIGNING == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: env.HAS_SIGNING == 'true' && github.event_name == 'workflow_dispatch' && inputs.release && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -103,7 +111,7 @@ jobs:
       # get the same build through the store. Needs the PLAY_SERVICE_ACCOUNT_JSON secret; without
       # it this step is skipped and the GitHub release still works as before.
       - name: Upload to Google Play (internal testing)
-        if: env.HAS_SIGNING == 'true' && env.HAS_PLAY == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: env.HAS_SIGNING == 'true' && env.HAS_PLAY == 'true' && github.event_name == 'workflow_dispatch' && inputs.release && github.ref == 'refs/heads/main'
         uses: r0adkll/upload-google-play@v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
