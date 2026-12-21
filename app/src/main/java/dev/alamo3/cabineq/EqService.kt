@@ -187,8 +187,24 @@ class EqService : MediaBrowserServiceCompat() {
             putBoolean(androidx.media.utils.MediaConstants.BROWSER_SERVICE_EXTRAS_KEY_SEARCH_SUPPORTED, true)
             putBoolean("android.media.browse.CONTENT_STYLE_SUPPORTED", true)
         }
+        // Android Auto's "start music automatically" sends play to the last media app on
+        // connect — but only to one whose session says it can play. Started fresh by the car's
+        // bind, this service had no player yet, so its session had no playback state at all and
+        // Auto never asked. Bring the player up now (it restores the last queue) and publish
+        // its state: paused on the last song, with play available.
+        runCatching {
+            val player = FilePlayer.get(this)
+            lastPlayerVersion = -1
+            updateMediaSession(player)
+            DLog.i(TAG, "browse root for $clientPackageName: queue ${player.queue.size}, ${player.state}")
+        }.onFailure { DLog.w(TAG, "could not publish the session state for $clientPackageName: ${it.message}") }
         return MediaBrowserServiceCompat.BrowserRoot(MediaBrowse.ROOT, extras)
     }
+
+    /** Who sent a session command (Android Auto, a headset, the lock screen), for the log. */
+    private fun caller(): String = runCatching {
+        mediaSession?.currentControllerInfo?.packageName
+    }.getOrNull() ?: "?"
 
     override fun onLoadChildren(
         parentId: String,
@@ -725,7 +741,18 @@ class EqService : MediaBrowserServiceCompat() {
             )
         )
         session.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() = FilePlayer.get(this@EqService).resume()
+            override fun onPlay() {
+                val player = FilePlayer.get(this@EqService)
+                DLog.i(TAG, "play from ${caller()} (${player.state}, queue ${player.queue.size})")
+                player.resume()
+            }
+            /** Auto (or the Assistant) getting ready to play: show the song it would resume. */
+            override fun onPrepare() {
+                val player = FilePlayer.get(this@EqService)
+                DLog.i(TAG, "prepare from ${caller()} (${player.state}, queue ${player.queue.size})")
+                lastPlayerVersion = -1
+                updateMediaSession(player)
+            }
             override fun onPause() = FilePlayer.get(this@EqService).pause()
             override fun onSkipToNext() = FilePlayer.get(this@EqService).next()
             override fun onSkipToPrevious() = FilePlayer.get(this@EqService).previous()
@@ -786,12 +813,15 @@ class EqService : MediaBrowserServiceCompat() {
             FilePlayer.State.PAUSED -> PlaybackState.STATE_PAUSED
             FilePlayer.State.LOADING -> PlaybackState.STATE_BUFFERING
             FilePlayer.State.ERROR -> PlaybackState.STATE_ERROR
-            FilePlayer.State.IDLE -> PlaybackState.STATE_STOPPED
+            // A queue restored from last time is "paused" on its song, ready to resume —
+            // "stopped" with nothing loaded reads as nothing to play.
+            FilePlayer.State.IDLE -> if (player.queue.isNotEmpty()) PlaybackState.STATE_PAUSED else PlaybackState.STATE_STOPPED
         }
         val speed = if (state == PlaybackState.STATE_PLAYING) 1f else 0f
         val playback = PlaybackState.Builder()
             .setActions(
                 PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
+                    PlaybackState.ACTION_PREPARE or
                     PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_STOP or
                     PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_SKIP_TO_QUEUE_ITEM or
                     PlaybackState.ACTION_PLAY_FROM_MEDIA_ID or PlaybackState.ACTION_PLAY_FROM_SEARCH or
