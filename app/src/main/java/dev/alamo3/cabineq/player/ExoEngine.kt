@@ -214,6 +214,8 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         tracksByKey.clear()
         qualities.clear()
         deferred.clear()
+        readySwaps.clear()
+        linedUpFor = null
         publishWaiting()
         failures = 0
         radioAsks = 0
@@ -281,8 +283,80 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
 
     fun skipTo(index: Int) = main.post {
         if (index < 0) return@post
+        // "Next": never onto a song that can't play yet when a later one can.
+        player?.let { p -> if (index == p.currentMediaItemIndex + 1) lineUpReady(index) }
         intents.skipTo(index)
         applyIntents()
+    }
+
+    // ---- never onto a song that isn't ready ----------------------------------------------
+    /** How often a song was put behind a ready one, by key (it gets a few chances, not endless). */
+    private val readySwaps = HashMap<String, Int>()
+    /** The song for which the next one was already lined up (checked once per song). */
+    private var linedUpFor: String? = null
+
+    /**
+     * Ready = it can make sound the moment it starts: a file on the phone, or the start of the
+     * song (or all of it) already in the cache. A link alone is not enough — the bytes still
+     * have to come, and that is where the silences were.
+     */
+    private fun isReady(index: Int): Boolean {
+        val p = player ?: return false
+        if (index !in 0 until p.mediaItemCount) return false
+        if (p.getMediaItemAt(index).localConfiguration?.uri?.scheme != SCHEME) return true
+        val key = keys.getOrNull(index) ?: return false
+        if (key in prefetched) return true
+        val track = tracksByKey[key] ?: return false
+        val c = cache(context) ?: return false
+        return runCatching { c.getCachedBytes("song:" + track.mediaId, 0, READY_BYTES) >= READY_BYTES }.getOrDefault(false)
+    }
+
+    /**
+     * Before moving on to [next]: if it can't make sound yet but a song a little further on can,
+     * that one plays first and [next] goes right behind it — it keeps being prepared meanwhile.
+     * Silence then only happens when nothing at all is ready. Returns whether it reordered.
+     */
+    private fun lineUpReady(next: Int): Boolean {
+        val p = player ?: return false
+        if (next >= p.mediaItemCount || isReady(next)) return false
+        val key = keys.getOrNull(next) ?: return false
+        val id = tracksByKey[key]?.mediaId ?: key
+        val swaps = readySwaps[id] ?: 0
+        if (swaps >= MAX_READY_SWAPS) return false
+        val ready = (next + 1 until minOf(p.mediaItemCount, next + 1 + READY_SEARCH)).firstOrNull { isReady(it) } ?: return false
+        val readyKey = keys[ready]
+        if (!owner.moveUpcoming(readyKey, next)) return false
+        readySwaps[id] = swaps + 1
+        DLog.i(TAG, "\"${tracksByKey[key]?.title}\" isn't ready yet: \"${tracksByKey[readyKey]?.title}\" plays first, it comes right after")
+        return true
+    }
+
+    private var stuckSince = 0L
+
+    /**
+     * Already sitting on a song that can't start (it came up before it was ready, or the user
+     * picked it): after a few seconds, play the next ready song and put this one right behind it.
+     */
+    private fun escapeStuck(p: ExoPlayer) {
+        val waiting = p.playbackState == Player.STATE_BUFFERING && p.playWhenReady && p.currentPosition < 500 &&
+            p.getMediaItemAt(p.currentMediaItemIndex).localConfiguration?.uri?.scheme == SCHEME
+        if (!waiting) { stuckSince = 0L; return }
+        if (stuckSince == 0L) { stuckSince = tickAt; return }
+        if (tickAt - stuckSince < STUCK_MS) return
+        stuckSince = 0L
+        val at = p.currentMediaItemIndex
+        val key = keys.getOrNull(at) ?: return
+        val track = tracksByKey[key] ?: return
+        val swaps = readySwaps[track.mediaId] ?: 0
+        if (swaps >= MAX_READY_SWAPS) return
+        val ready = (at + 1 until minOf(p.mediaItemCount, at + 1 + READY_SEARCH)).firstOrNull { isReady(it) } ?: return
+        val readyKey = keys[ready]
+        if (ready != at + 1 && !owner.moveUpcoming(readyKey, at + 1)) return
+        readySwaps[track.mediaId] = swaps + 1
+        DLog.i(TAG, "\"${track.title}\" can't start yet: playing \"${tracksByKey[readyKey]?.title}\" now, it comes right after")
+        p.seekToDefaultPosition(at + 1)
+        // Back in line behind the song now playing (a fresh entry; the one passed stays in history).
+        main.post { owner.playNext(track) }
     }
 
     fun seekTo(ms: Long) = main.post { intents.seekTo(ms); applyIntents() }
@@ -949,9 +1023,19 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
     private fun tick() {
         val p = player ?: return
         val position = p.currentPosition.coerceAtLeast(0)
+        // Shortly before this song ends on its own: make sure what follows can play at once.
+        val dur = p.duration
+        val key = keys.getOrNull(p.currentMediaItemIndex)
+        if (p.isPlaying && key != null && linedUpFor != key && dur != C.TIME_UNSET && dur > 0 &&
+            dur - position < LINE_UP_BEFORE_MS && p.repeatMode != Player.REPEAT_MODE_ONE
+        ) {
+            linedUpFor = key
+            lineUpReady(p.currentMediaItemIndex + 1)
+        }
         tickPositionMs = position
         bufferedAheadMs = (p.bufferedPosition - p.currentPosition).coerceAtLeast(0)
         tickAt = SystemClock.elapsedRealtime()
+        escapeStuck(p)
         advancing = p.isPlaying
         if (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING) {
             bridge.position(position)
@@ -1362,6 +1446,16 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         private const val AHEAD_YOUTUBE = 20
         /** How many songs ahead are downloaded whole, ready before their turn. */
         private const val AHEAD_PREFETCH = 3
+        /** The start of a song this big in the cache (~15-60 s of audio) counts as ready. */
+        private const val READY_BYTES = 512L * 1024
+        /** Seconds on 0:00 before a ready song is played instead. */
+        private const val STUCK_MS = 3_000L
+        /** How far ahead a ready song is looked for. */
+        private const val READY_SEARCH = 6
+        /** A song goes behind a ready one at most this often, then it gets its turn regardless. */
+        private const val MAX_READY_SWAPS = 3
+        /** Lined up this long before the playing song ends (the cache may finish meanwhile). */
+        private const val LINE_UP_BEFORE_MS = 12_000L
         /** How much of the next song is prepared and buffered while the current one plays. */
         private const val PRELOAD_NEXT_US = 15_000_000L
         /** The playing song needs this much buffered before the next one starts downloading... */
