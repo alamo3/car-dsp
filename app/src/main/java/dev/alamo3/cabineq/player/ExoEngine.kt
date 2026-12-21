@@ -283,8 +283,14 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
 
     fun skipTo(index: Int) = main.post {
         if (index < 0) return@post
-        // "Next": never onto a song that can't play yet when a later one can.
-        player?.let { p -> if (index == p.currentMediaItemIndex + 1) lineUpReady(index) }
+        // "Next": never onto a song that can't play yet when a later one can. The move reaches
+        // the player in its own posted step, so the skip waits for it (posted after it): skipping
+        // first landed on the song before the move, and the screen and the sound split apart.
+        val p = player
+        if (p != null && index == p.currentMediaItemIndex + 1 && lineUpReady(index)) {
+            main.post { intents.skipTo(index); applyIntents() }
+            return@post
+        }
         intents.skipTo(index)
         applyIntents()
     }
@@ -354,9 +360,16 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         if (ready != at + 1 && !owner.moveUpcoming(readyKey, at + 1)) return
         readySwaps[track.mediaId] = swaps + 1
         DLog.i(TAG, "\"${track.title}\" can't start yet: playing \"${tracksByKey[readyKey]?.title}\" now, it comes right after")
-        p.seekToDefaultPosition(at + 1)
-        // Back in line behind the song now playing (a fresh entry; the one passed stays in history).
-        main.post { owner.playNext(track) }
+        // After the move has reached the player (it is posted), by key, not by a position that
+        // may have shifted; then back in line behind it (a fresh entry; the passed one stays in
+        // history).
+        main.post {
+            val pl = player ?: return@post
+            val i = keys.indexOf(readyKey)
+            if (i < 0) return@post
+            pl.seekToDefaultPosition(i)
+            main.post { owner.playNext(track) }
+        }
     }
 
     fun seekTo(ms: Long) = main.post { intents.seekTo(ms); applyIntents() }
@@ -1035,6 +1048,13 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         tickPositionMs = position
         bufferedAheadMs = (p.bufferedPosition - p.currentPosition).coerceAtLeast(0)
         tickAt = SystemClock.elapsedRealtime()
+        // The player's position in the queue changed without a song change being reported (a
+        // queue edit raced a skip): follow it, or the screen shows one song while another plays
+        // and "next" keeps asking for the song that is already on.
+        if (p.mediaItemCount > 0 && keys.getOrNull(p.currentMediaItemIndex) != currentKey) {
+            DLog.w(TAG, "screen and player disagreed (${currentKey?.let { tracksByKey[it]?.title }} vs ${currentTrack()?.title}): following the player")
+            onSongChanged()
+        }
         escapeStuck(p)
         advancing = p.isPlaying
         if (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING) {
