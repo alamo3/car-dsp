@@ -18,6 +18,19 @@ import java.util.concurrent.Executors
  * Sources are configured in [Settings], so a track restored from a saved queue resolves exactly
  * like a fresh one instead of holding onto a screen's addon instance.
  */
+/**
+ * Fakes for the resolver tests: Nebula and YouTube answers (and their timing) decided by the test.
+ * Both null in the app.
+ */
+internal object ResolverTestHooks {
+    /** Stands in for Nebula: return a link, sleep, or throw (AddonNotReady, AddonException 404...). */
+    @Volatile var nebula: ((Track, waitIfPending: Boolean) -> TrackResolver.Resolved)? = null
+    /** Stands in for the YouTube companion: a link, or null for "no copy". */
+    @Volatile var youtube: ((Track, urgent: Boolean) -> YouTubeCompanion.Link?)? = null
+
+    fun reset() { nebula = null; youtube = null; TrackResolver.resetForTests() }
+}
+
 object TrackResolver {
 
     /**
@@ -55,6 +68,11 @@ object TrackResolver {
     private fun cachedLink(track: Track): Cached? =
         linkCache[track.mediaId]?.takeIf { SystemClock.elapsedRealtime() - it.at < ttlFor(it.via) }
 
+    /** Tests: forget every cached link, lookup and failure. */
+    internal fun resetForTests() {
+        linkCache.clear(); youtubeAhead.clear(); failedUntil.clear(); failures.clear(); inFlight.clear(); stages.clear()
+    }
+
     /** A link that failed must not be handed out again. */
     fun forget(track: Track) {
         linkCache.remove(track.mediaId)
@@ -83,7 +101,8 @@ object TrackResolver {
         return try {
             // Nobody is waiting for this one: give yt-dlp time (it takes ~20 s on a phone now),
             // rather than timing out at 25 s and throwing the finished work away.
-            val l = YouTubeCompanion.resolve(context, track, timeoutMs = 90_000L, urgent = false)
+            val l = ResolverTestHooks.youtube?.let { f -> f(track, false) ?: throw IllegalStateException("no YouTube copy") }
+                ?: YouTubeCompanion.resolve(context, track, timeoutMs = 90_000L, urgent = false)
             youtubeAhead[track.mediaId] = Cached(l.url, l.quality, SystemClock.elapsedRealtime(), l.headers, "YouTube")
             true
         } catch (e: InterruptedException) {
@@ -212,9 +231,9 @@ object TrackResolver {
         val settings = Settings(context)
         return when (track.source) {
             Track.Source.ADDON -> {
-                val link = settings.addonLink
+                val link = if (ResolverTestHooks.nebula != null) "test://nebula" else settings.addonLink
                 cachedLink(track)?.let { return Resolved(it.url, it.quality, it.headers, it.via) }
-                val youtube = YouTubeCompanion.usable(context)
+                val youtube = ResolverTestHooks.youtube != null || YouTubeCompanion.usable(context)
                 // A song picked from YouTube's own results: that video, Nebula only if it fails.
                 if (track.youtubeId != null && YouTubeCompanion.installed(context)) {
                     fromYouTube(context, track, onNote, urgent)?.let { return it }
@@ -298,7 +317,8 @@ object TrackResolver {
         }
         onNote("Finding it on YouTube…")
         return try {
-            val l = YouTubeCompanion.resolve(context, track, urgent = urgent)
+            val l = ResolverTestHooks.youtube?.let { f -> f(track, urgent) ?: throw YouTubeCompanion.NotFound("no YouTube copy") }
+                ?: YouTubeCompanion.resolve(context, track, urgent = urgent)
             Resolved(l.url, l.quality, l.headers, via = "YouTube")
                 .also { linkCache[track.mediaId] = Cached(it.url, it.quality, SystemClock.elapsedRealtime(), it.headers, it.via) }
         } catch (e: InterruptedException) {
@@ -318,6 +338,7 @@ object TrackResolver {
         maxWaitMs: Long,
         waitIfPending: Boolean,
     ): Resolved {
+        ResolverTestHooks.nebula?.let { return it(track, waitIfPending) }
         // A discovered song (Discover) is only a title and artist until now: find the
         // same recording on the addon right before it plays.
         val id = track.sourceId
