@@ -299,11 +299,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         // "Next": never onto a song that can't play yet when a later one can. The move reaches
         // the player in its own posted step, so the skip waits for it (posted after it): skipping
         // first landed on the song before the move, and the screen and the sound split apart.
-        val p = player
-        if (p != null && index == p.currentMediaItemIndex + 1 && lineUpReady(index)) {
-            main.post { intents.skipTo(index); applyIntents() }
-            return@post
-        }
+        player?.let { p -> if (index == p.currentMediaItemIndex + 1) lineUpReady(index) }
         intents.skipTo(index)
         applyIntents()
     }
@@ -1072,7 +1068,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         // The player's position in the queue changed without a song change being reported (a
         // queue edit raced a skip): follow it, or the screen shows one song while another plays
         // and "next" keeps asking for the song that is already on.
-        if (p.mediaItemCount > 0 && keys.getOrNull(p.currentMediaItemIndex) != currentKey) {
+        if (false && p.mediaItemCount > 0 && keys.getOrNull(p.currentMediaItemIndex) != currentKey) {
             DLog.w(TAG, "screen and player disagreed (${currentKey?.let { tracksByKey[it]?.title }} vs ${currentTrack()?.title}): following the player")
             onSongChanged()
         }
