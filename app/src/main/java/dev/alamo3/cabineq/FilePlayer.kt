@@ -2156,6 +2156,10 @@ class FilePlayer private constructor(private val context: Context) {
         /** The instance if one was ever created (doesn't create one). */
         fun peek(): FilePlayer? = instance
 
+        /** Tests: a fresh player per test (each test has its own application). */
+        @androidx.annotation.VisibleForTesting
+        internal fun resetForTests() { instance = null }
+
         // PCM conversion lives in [dev.alamo3.cabineq.music.Pcm], shared with the Media3 engine so
         // both feed the DSP the same samples.
         private fun bytesPerSample(encoding: Int): Int = dev.alamo3.cabineq.music.Pcm.bytesPerSample(encoding)

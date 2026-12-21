@@ -78,6 +78,19 @@ import java.util.concurrent.Executors
  *
  * Not carried over yet: loudness matching (the gain shows as off with this engine).
  */
+/**
+ * Seams for the player scenario tests (app/src/test/.../PlayerScenarioTest): a test builds the
+ * real engine around a test ExoPlayer with fake media, decides which songs count as ready, and
+ * keeps the network-bound look-ahead out. All null/false in the app.
+ */
+internal object EngineTestHooks {
+    @Volatile var buildPlayer: ((Context) -> ExoPlayer)? = null
+    @Volatile var isReady: ((Track) -> Boolean)? = null
+    @Volatile var noLookAhead = false
+    /** The player the engine built last (for the tests' checks). */
+    @Volatile var lastPlayer: ExoPlayer? = null
+}
+
 internal class ExoEngine(private val owner: FilePlayer, private val bridge: FilePlayer.Bridge) {
 
     private val context: Context = bridge.context
@@ -311,6 +324,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         if (index !in 0 until p.mediaItemCount) return false
         if (p.getMediaItemAt(index).localConfiguration?.uri?.scheme != SCHEME) return true
         val key = keys.getOrNull(index) ?: return false
+        EngineTestHooks.isReady?.let { f -> return tracksByKey[key]?.let(f) ?: false }
         if (key in prefetched) return true
         val track = tracksByKey[key] ?: return false
         val c = cache(context) ?: return false
@@ -550,6 +564,13 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
 
     private fun ensurePlayer(): ExoPlayer {
         player?.let { return it }
+        EngineTestHooks.buildPlayer?.let { build ->
+            val built = build(context)
+            built.addListener(listener)
+            player = built
+            EngineTestHooks.lastPlayer = built
+            return built
+        }
         val freshSink = DspAudioSink(bridge)
         sinkRef = freshSink
         val renderers = object : DefaultRenderersFactory(context) {
@@ -1224,6 +1245,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
      * (the request itself is what started the caching) and brought forward again when ready.
      */
     private fun checkAhead() {
+        if (EngineTestHooks.noLookAhead) return
         val p = player ?: return
         val at = p.currentMediaItemIndex
         // Asking for a song's link is also what makes TorBox start caching it, so the further

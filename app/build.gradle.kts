@@ -130,6 +130,8 @@ android {
     testOptions {
         // android.util.Log and friends return defaults in JVM tests instead of throwing.
         unitTests.isReturnDefaultValues = true
+        // Robolectric (the player scenario tests) reads the merged resources and manifest.
+        unitTests.isIncludeAndroidResources = true
     }
 }
 
@@ -151,5 +153,10 @@ dependencies {
     // JVM tests (src/test): the framework's org.json is only a stub off-device, so tests bring
     // a real one.
     testImplementation("junit:junit:4.13.2")
+    // Player scenario tests: the real Media3 player and engine on the JVM, with fake media.
+    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("androidx.media3:media3-test-utils:1.10.1")
+    testImplementation("androidx.media3:media3-test-utils-robolectric:1.10.1")
     testImplementation("org.json:json:20240303")
 }
