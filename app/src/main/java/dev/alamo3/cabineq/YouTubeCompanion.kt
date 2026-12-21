@@ -128,6 +128,7 @@ object YouTubeCompanion {
         DLog.i(TAG, "\"${track.title}\" -> ${a.getString("videoId")} (${a.getString("channel")}) in ${System.currentTimeMillis() - started} ms" +
             (if (urgent) "" else " (ahead)") +
             (a.getLong("ytMs", 0L).takeIf { it > 0 }?.let { ", ${a.getString("path") ?: "yt-dlp"} $it ms" } ?: "") +
+            (a.getString("fastWhy")?.let { "; fast path missed: $it" } ?: "") +
             (a.getString("warn")?.takeIf { it.isNotBlank() }?.let { "; yt-dlp: $it" } ?: ""))
         return Link(a.getString("url")!!, headers, a.getString("quality") ?: "YouTube", a.getString("videoId").orEmpty())
     }

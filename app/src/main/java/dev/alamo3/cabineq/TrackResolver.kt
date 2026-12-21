@@ -134,12 +134,15 @@ object TrackResolver {
         val mine = java.util.concurrent.CompletableFuture<Resolved>()
         val running = inFlight.putIfAbsent(track.mediaId, mine)
         if (running != null) {
-            joinRunning(running, isCancelled)?.let { return it }
+            joinRunning(running, isCancelled) { stages[track.mediaId]?.let(onNote) }?.let { return it }
             // It failed (e.g. look-ahead doesn't wait for TorBox): try ourselves, our own way.
             return resolve(context, track, onNote, isCancelled, maxWaitMs, waitIfPending, urgent)
         }
+        // What this lookup is doing, so a second asker (the song coming up while look-ahead is
+        // still on it) can show it too instead of a vague "waiting".
+        val noting: (String?) -> Unit = { n -> if (n == null) stages.remove(track.mediaId) else stages[track.mediaId] = n; onNote(n) }
         try {
-            return resolveInner(context, track, onNote, isCancelled, maxWaitMs, waitIfPending, urgent)
+            return resolveInner(context, track, noting, isCancelled, maxWaitMs, waitIfPending, urgent)
                 .also { failedUntil.remove(track.mediaId); failures.remove(track.mediaId); mine.complete(it) }
         } catch (e: InterruptedException) {
             mine.completeExceptionally(e)
@@ -163,16 +166,25 @@ object TrackResolver {
             throw e
         } finally {
             inFlight.remove(track.mediaId, mine)
+            stages.remove(track.mediaId)
         }
     }
+
+    /** The latest status note of each lookup in progress. */
+    private val stages = ConcurrentHashMap<String, String>()
 
     /** Lookups in progress, by song: a second ask for the same song shares the first one's answer. */
     private val inFlight = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Resolved>>()
 
     /** The running lookup's answer, or null if it failed; gives up when [isCancelled]. */
-    private fun joinRunning(running: java.util.concurrent.CompletableFuture<Resolved>, isCancelled: () -> Boolean): Resolved? {
+    private fun joinRunning(
+        running: java.util.concurrent.CompletableFuture<Resolved>,
+        isCancelled: () -> Boolean,
+        showStage: () -> Unit,
+    ): Resolved? {
         while (true) {
             if (isCancelled() || Thread.currentThread().isInterrupted) throw InterruptedException("cancelled")
+            showStage()
             try {
                 return running.get(250, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (e: java.util.concurrent.TimeoutException) {
@@ -257,6 +269,11 @@ object TrackResolver {
             isCancelled = isCancelled,
             onPrimaryError = { e ->
                 DLog.i("CabinEQ/Resolve", "\"${track.title}\": Nebula ${dev.alamo3.cabineq.player.SourceTrouble.of(e).describe(e)}")
+                // Say what is going on rather than "waiting on Nebula" while YouTube is the one working.
+                onNote(
+                    if (e is dev.alamo3.cabineq.addon.AddonNotReady) "TorBox is still downloading it — getting it from YouTube…"
+                    else "Not ready on Nebula — getting it from YouTube…"
+                )
             },
         )
         return when (outcome) {

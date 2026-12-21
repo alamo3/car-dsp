@@ -9,17 +9,34 @@ import java.net.URL
  * An audio link straight from YouTube's own player API, in about a second, instead of a ~20 s
  * yt-dlp run (most of which is starting Python and working through YouTube's web player).
  *
- * It asks as YouTube's VR app (the "android_vr" client yt-dlp also uses): that client is given
- * plain stream URLs, with nothing to decipher. Every link is checked with a two-byte request
- * before it is handed out, and anything off — a refusal, a changed answer, a link that doesn't
- * open — returns null so yt-dlp does the job as before. YouTube changes what its clients get
- * from time to time; then this simply stops being used for a while.
+ * It asks as one of the YouTube apps that get plain stream URLs with nothing to decipher and no
+ * proof-of-origin token: the Vision Pro app first (yt-dlp's own default when it has no
+ * JavaScript engine, as of its Dec 2026 release), then the VR app (which since needs a token for
+ * most links, but costs nothing to try). Every link is checked with a two-byte request before it
+ * is handed out, and anything off returns null so yt-dlp does the job as before. YouTube changes
+ * what its clients get from time to time; then this simply stops being used for a while.
  */
 object FastPath {
     private const val TAG = "CabinEQYt/Fast"
-    private const val CLIENT_VERSION = "1.65.10"
-    private const val UA = "com.google.android.apps.youtube.vr.oculus/$CLIENT_VERSION " +
-        "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+    private class Client(
+        val name: String, val id: Int, val version: String, val ua: String,
+        val extra: Map<String, Any>,
+    )
+
+    // Copied from yt-dlp's client list (yt_dlp/extractor/youtube/_base.py), Dec 2026.
+    private val CLIENTS = listOf(
+        Client(
+            "VISIONOS", 101, "1.02",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+            mapOf("deviceMake" to "Apple", "deviceModel" to "RealityDevice17,1", "osName" to "visionOS", "osVersion" to "26.5.23O471"),
+        ),
+        Client(
+            "ANDROID_VR", 28, "1.65.10",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            mapOf("deviceMake" to "Oculus", "deviceModel" to "Quest 3", "androidSdkVersion" to 32, "osName" to "Android", "osVersion" to "12L"),
+        ),
+    )
 
     /** After a few misses in a row, yt-dlp alone for a while (each miss costs a second or two). */
     @Volatile private var misses = 0
@@ -27,36 +44,46 @@ object FastPath {
     private const val MISSES_TO_PAUSE = 3
     private const val PAUSE_MS = 30 * 60_000L
 
+    /** Why the last attempt on this thread didn't work (for CabinEQ's log). */
+    private val why = ThreadLocal<String?>()
+    fun lastMiss(): String? = why.get()
+
     fun audio(id: String): Yt.Result? {
-        if (System.currentTimeMillis() < offUntil) return null
+        why.set(null)
+        if (System.currentTimeMillis() < offUntil) { why.set("resting after misses"); return null }
         val started = System.currentTimeMillis()
-        val r = runCatching { fetch(id) }.onFailure { Log.i(TAG, "$id: ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
-        if (r == null) {
-            if (++misses >= MISSES_TO_PAUSE) {
-                offUntil = System.currentTimeMillis() + PAUSE_MS
-                misses = 0
-                Log.i(TAG, "missed $MISSES_TO_PAUSE in a row: yt-dlp only for 30 minutes")
+        val reasons = ArrayList<String>()
+        for (c in CLIENTS) {
+            val r: Any = try { fetch(id, c) } catch (e: Exception) {
+                "${e.javaClass.simpleName} ${e.message.orEmpty().take(80)}"
             }
-            return null
+            if (r is Yt.Result) {
+                misses = 0
+                Log.i(TAG, "$id via ${c.name} in ${System.currentTimeMillis() - started} ms")
+                return r
+            }
+            reasons.add("${c.name}: $r")
         }
-        misses = 0
-        Log.i(TAG, "$id in ${System.currentTimeMillis() - started} ms")
-        return r
+        why.set(reasons.joinToString("; ").take(300))
+        Log.i(TAG, "$id: ${why.get()}")
+        if (++misses >= MISSES_TO_PAUSE) {
+            offUntil = System.currentTimeMillis() + PAUSE_MS
+            misses = 0
+            Log.i(TAG, "missed $MISSES_TO_PAUSE in a row: yt-dlp only for 30 minutes")
+        }
+        return null
     }
 
-    private fun fetch(id: String): Yt.Result? {
+    /** A [Yt.Result], or a String saying why not. */
+    private fun fetch(id: String, c: Client): Any {
         val t0 = System.currentTimeMillis()
         val client = JSONObject()
-            .put("clientName", "ANDROID_VR")
-            .put("clientVersion", CLIENT_VERSION)
-            .put("deviceMake", "Oculus")
-            .put("deviceModel", "Quest 3")
-            .put("androidSdkVersion", 32)
-            .put("osName", "Android")
-            .put("osVersion", "12L")
-            .put("userAgent", UA)
+            .put("clientName", c.name)
+            .put("clientVersion", c.version)
+            .put("userAgent", c.ua)
             .put("hl", "en")
             .put("gl", "US")
+        c.extra.forEach { (k, v) -> client.put(k, v) }
         val body = JSONObject()
             .put("context", JSONObject().put("client", client))
             .put("videoId", id)
@@ -68,35 +95,38 @@ object FastPath {
             connectTimeout = 6_000
             readTimeout = 8_000
             setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("User-Agent", UA)
-            setRequestProperty("X-YouTube-Client-Name", "28")
-            setRequestProperty("X-YouTube-Client-Version", CLIENT_VERSION)
+            setRequestProperty("User-Agent", c.ua)
+            setRequestProperty("X-YouTube-Client-Name", c.id.toString())
+            setRequestProperty("X-YouTube-Client-Version", c.version)
+            setRequestProperty("Origin", "https://www.youtube.com")
         }
         val o = try {
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
-            if (conn.responseCode !in 200..299) return null.also { Log.i(TAG, "$id: HTTP ${conn.responseCode}") }
+            if (conn.responseCode !in 200..299) return "HTTP ${conn.responseCode}"
             JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
         } finally { conn.disconnect() }
 
-        val status = o.optJSONObject("playabilityStatus")?.optString("status")
-        if (status != "OK") return null.also { Log.i(TAG, "$id: $status") }
-        val formats = o.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
-        val audio = (0 until formats.length()).map { formats.getJSONObject(it) }
-            .filter { it.optString("mimeType").startsWith("audio/") && it.optString("url").startsWith("https://") }
-        if (audio.isEmpty()) return null
+        val ps = o.optJSONObject("playabilityStatus")
+        val status = ps?.optString("status")
+        if (status != "OK") return "$status ${ps?.optString("reason").orEmpty()}".trim()
+        val formats = o.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return "no formats"
+        val all = (0 until formats.length()).map { formats.getJSONObject(it) }.filter { it.optString("mimeType").startsWith("audio/") }
+        val audio = all.filter { it.optString("url").startsWith("https://") }
+        if (audio.isEmpty()) return if (all.isNotEmpty()) "audio needs deciphering" else "no audio formats"
         // Opus first (as with yt-dlp), then AAC; the best of each. Not "drc" (dynamics-compressed) copies.
         val plain = audio.filter { !it.optBoolean("isDrc") }.ifEmpty { audio }
         val f = plain.filter { "opus" in it.optString("mimeType") }.maxByOrNull { it.optInt("bitrate") }
-            ?: plain.maxByOrNull { it.optInt("bitrate") } ?: return null
+            ?: plain.maxByOrNull { it.optInt("bitrate") } ?: return "no audio"
         val url = f.getString("url")
-        if (!opens(url)) return null.also { Log.i(TAG, "$id: link refused") }
+        val code = opens(url, c.ua)
+        if (code != 200 && code != 206) return "link refused ($code)"
 
         val details = o.optJSONObject("videoDetails")
         val codec = if ("opus" in f.optString("mimeType")) "OPUS" else "AAC"
         val kbps = (f.optInt("averageBitrate").takeIf { it > 0 } ?: f.optInt("bitrate")) / 1000
         return Yt.Result(
             url = url,
-            headers = mapOf("User-Agent" to UA),
+            headers = mapOf("User-Agent" to c.ua),
             videoId = id,
             title = details?.optString("title").orEmpty(),
             channel = details?.optString("author").orEmpty(),
@@ -108,13 +138,13 @@ object FastPath {
     }
 
     /** The first two bytes, as the player will ask: a link YouTube refuses (403) fails here, not mid-song. */
-    private fun opens(url: String): Boolean {
+    private fun opens(url: String, ua: String): Int {
         val c = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 5_000
             readTimeout = 5_000
-            setRequestProperty("User-Agent", UA)
+            setRequestProperty("User-Agent", ua)
             setRequestProperty("Range", "bytes=0-1")
         }
-        return try { c.responseCode == 206 || c.responseCode == 200 } catch (e: Exception) { false } finally { c.disconnect() }
+        return try { c.responseCode } catch (e: Exception) { -1 } finally { c.disconnect() }
     }
 }

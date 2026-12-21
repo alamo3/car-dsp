@@ -969,7 +969,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
                 owner.setNote(
                     if (!MediaCache.isOnline(context)) "No connection — waiting for it"
                     else if (links[currentKey ?: ""] != null) "Downloading — slow connection"
-                    else "Waiting on Nebula…"
+                    else "Getting the song ready…"
                 )
             }
         } else if (p.playbackState != Player.STATE_BUFFERING) {
