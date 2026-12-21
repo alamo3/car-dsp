@@ -122,10 +122,20 @@ class PlayerScenarioTest {
         assertEquals("C plays first", "C", next())
         assertInSync("after the reorder")
         assertEquals(listOf("A", "C", "B", "D"), titles())
+        notReady -= "B"                       // it got prepared meanwhile
         assertEquals("then B", "B", next())
         assertInSync("after B")
         assertEquals("D", next())
         assertInSync("after D")
+    }
+
+    /** A song that never gets ready is passed over a few times, never forever. */
+    @Test fun `a never-ready song still gets its turn`() {
+        notReady += "B"
+        start("A", "B", "C", "D", "E", "F")
+        val heard = mutableListOf<String?>()
+        repeat(5) { heard += next(); assertInSync("step $it") }
+        assert("B" in heard) { "B never played: $heard" }
     }
 
     @Test fun `nothing ready means no reorder`() {
