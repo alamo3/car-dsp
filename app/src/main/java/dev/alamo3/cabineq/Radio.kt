@@ -133,6 +133,12 @@ object Radio {
         val song = anchorSongs[anchor.lowercase()] ?: return emptyList()
         loadCache(context)
         val k = "~song:" + key(song)
+        // The picker, the matcher and a new anchor's warm-up can all want it at once: one request.
+        return synchronized(stationLocks.getOrPut(k) { Any() }) { fetchSongPool(context, k, song, anchor) }
+    }
+    private val stationLocks = ConcurrentHashMap<String, Any>()
+
+    private fun fetchSongPool(context: Context, k: String, song: Track, anchor: String): List<Candidate> {
         val now = SystemClock.elapsedRealtime()
         synchronized(buildLock) { pools[k]?.let { if (now - it.at < CACHE_TTL_MS) return it.candidates } }
         if (stationRetryAt[k]?.let { now < it } == true) return emptyList()
