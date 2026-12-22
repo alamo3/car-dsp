@@ -49,8 +49,8 @@ object NativeDsp {
     external fun fadeIn(handle: Long, frames: Int)
 
     /**
-     * out = [input peak, output peak, min limiter gain, true peak, clicks], all linear except
-     * the count; reset on read.
+     * out = [input peak, output peak, min limiter gain, true peak, clicks, clicks already in
+     * the source], all linear except the counts; reset on read.
      */
     external fun readMeters(handle: Long, out: FloatArray)
 }

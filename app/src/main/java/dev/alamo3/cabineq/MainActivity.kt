@@ -201,6 +201,16 @@ class MainActivity : Activity() {
             alpha = 0.7f
             setPadding(0, 0, 0, dp(8))
         })
+        root.addView(switch("Original sound (to compare)", EngineState.originalSound) { on ->
+            EngineState.originalSound = on
+            FilePlayer.peek()?.refreshRouteDependentParams()
+        })
+        root.addView(TextView(this).apply {
+            text = "Plays the song untouched: no EQ, cabin tuning or limiter, 3 dB quieter. If a " +
+                "crackle is still there, it is in the recording or comes after CabinEQ. Turns " +
+                "itself off when the app restarts."
+            textSize = 12f
+        })
         root.addView(switch("High-frequency guard (Bluetooth & Android Auto)", settings.bluetoothHfGuard) { on ->
             settings.bluetoothHfGuard = on
             FilePlayer.peek()?.refreshRouteDependentParams()

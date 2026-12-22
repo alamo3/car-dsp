@@ -101,9 +101,9 @@ Java_dev_alamo3_cabineq_NativeDsp_fadeIn(JNIEnv*, jobject, jlong h, jint frames)
 
 JNIEXPORT void JNICALL
 Java_dev_alamo3_cabineq_NativeDsp_readMeters(JNIEnv* env, jobject, jlong h, jfloatArray out) {
-    float m[5];
+    float m[6];
     engine(h)->readMeters(m);
-    env->SetFloatArrayRegion(out, 0, 5, m);
+    env->SetFloatArrayRegion(out, 0, 6, m);
 }
 
 }  // extern "C"

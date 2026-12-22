@@ -320,7 +320,7 @@ class FilePlayer private constructor(private val context: Context) {
     private var eqLimiterLin = 0.7943f   // -2 dBFS, see EqService.LIMITER_THRESHOLD_LIN
     private var eqVersion = 0
     @Volatile private var current: Output? = null
-    private val meterScratch = FloatArray(5)
+    private val meterScratch = FloatArray(6)
 
     /**
      * Designs the whole chain for [rate] (user EQ, cabin correction, limiter, Bluetooth guard)
@@ -330,6 +330,11 @@ class FilePlayer private constructor(private val context: Context) {
     private fun pushEqLocked(handle: Long, rate: Int, bluetooth: Boolean): Boolean {
         val bands = eqBands ?: return false
         if (handle == 0L) return false
+        if (EngineState.originalSound) {
+            // Only turned down, by enough that a loud master never reaches the limiter.
+            NativeDsp.setParams(handle, DoubleArray(0), 0, EqService.dbToLin(-3f), 1f, null, 0)
+            return true
+        }
         val user = EqDesign.designAll(bands, rate.toDouble())
         // Cabin correction rides on the same engine, as extra biquads after the user's bands.
         val cabin = cabinCurve()
@@ -1046,18 +1051,18 @@ class FilePlayer private constructor(private val context: Context) {
      * the limiter working hard, or clicks counted at the output.
      */
     private class SongLevels {
-        var reads = 0; var pinned = 0; var hardLimit = 0; var clicks = 0
+        var reads = 0; var pinned = 0; var hardLimit = 0; var clicks = 0; var sourceClicks = 0
         var inPeak = 0f; var truePeak = 0f; var minGain = 1f
         fun add(m: FloatArray) {
             reads++
             inPeak = max(inPeak, m[0]); truePeak = max(truePeak, m[3]); minGain = minOf(minGain, m[2])
             if (m[0] >= 0.999f) pinned++
             if (m[2] < 0.708f) hardLimit++            // more than 3 dB of gain reduction
-            clicks += m[4].toInt()
+            clicks += m[4].toInt(); sourceClicks += m[5].toInt()
         }
         fun describe(): String = String.format(java.util.Locale.US,
-            "in peak %.1f dBFS (at full scale in %d of %d reads), limiter down to %.1f dB (over 3 dB in %d), out true peak %.1f dBFS, %d clicks",
-            EqService.toDb(inPeak), pinned, reads, EqService.toDb(minGain), hardLimit, EqService.toDb(truePeak), clicks)
+            "in peak %.1f dBFS (at full scale in %d of %d reads), limiter down to %.1f dB (over 3 dB in %d), out true peak %.1f dBFS, %d clicks (%d already in the source)",
+            EqService.toDb(inPeak), pinned, reads, EqService.toDb(minGain), hardLimit, EqService.toDb(truePeak), clicks, sourceClicks)
     }
     private var songLevels = SongLevels()
 
@@ -1065,7 +1070,7 @@ class FilePlayer private constructor(private val context: Context) {
     private fun logSongLevels(title: String?) {
         val done = synchronized(eqLock) { songLevels.also { songLevels = SongLevels() } }
         if (done.reads < 10 || title == null) return
-        DLog.i(TAG, "Levels for \"$title\" (${if (settings.floatDecoding) "float" else "16-bit"} decode, " +
+        DLog.i(TAG, "Levels for \"$title\" (${if (EngineState.originalSound) "original sound, " else ""}${if (settings.floatDecoding) "float" else "16-bit"} decode, " +
             "${qualityLabel ?: "?"}): ${done.describe()}")
     }
 

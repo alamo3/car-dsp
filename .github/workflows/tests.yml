@@ -21,6 +21,11 @@ jobs:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ hashFiles('app/build.gradle.kts') }}
           restore-keys: robolectric-
+      - name: DSP tests (the real native code, off the phone)
+        run: |
+          for t in dsp-test resampler-test; do
+            g++ -O2 -std=c++17 -I app/src/main/cpp tools/$t.cpp -o /tmp/$t && /tmp/$t
+          done
       - name: Unit and player scenario tests
         run: ./gradlew --no-daemon :app:testDebugUnitTest :companion:testDebugUnitTest
       - name: Test report

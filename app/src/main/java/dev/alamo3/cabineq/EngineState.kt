@@ -34,6 +34,8 @@ object EngineState {
     @Volatile var playerTruePeakDb = -120f
     /** Discontinuities detected in the output since the app started (should stay at 0). */
     @Volatile var playerClicks = 0L
+    /** Play songs untouched (no EQ, cabin tuning or limiter), to compare. Off again on restart. */
+    @Volatile var originalSound = false
     @Volatile var playerRoute: String? = null
     @Volatile var playerMessage: String? = null
 }
