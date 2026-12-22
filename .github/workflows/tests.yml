@@ -16,7 +16,7 @@ jobs:
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
       - name: Unit and player scenario tests
-        run: ./gradlew --no-daemon :app:testDebugUnitTest
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :companion:testDebugUnitTest
       - name: Test report
         if: always()
         uses: actions/upload-artifact@v4
@@ -27,7 +27,7 @@ jobs:
       - name: Failures, readable in the log
         if: failure()
         run: |
-          for f in app/build/test-results/testDebugUnitTest/*.xml; do
+          for f in */build/test-results/testDebugUnitTest/*.xml; do
             grep -q "<failure" "$f" && python3 - "$f" <<'PY'
           import sys, xml.etree.ElementTree as ET
           for tc in ET.parse(sys.argv[1]).getroot().iter('testcase'):

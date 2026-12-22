@@ -88,7 +88,11 @@ object YouTubeCompanion {
      */
     /** @param urgent the song is wanted now (not look-ahead): it goes ahead of prefetch work. */
     // yt-dlp alone takes ~20 s on a phone now; 25 s left no room and threw finished work away.
-    fun resolve(context: Context, track: Track, timeoutMs: Long = 35_000L, urgent: Boolean = true): Link {
+    fun resolve(
+        context: Context, track: Track, timeoutMs: Long = 35_000L, urgent: Boolean = true,
+        /** After a link died partway: the YouTube app it came from, and the exact stream to go on with. */
+        avoid: String? = null, itag: Int = 0,
+    ): Link {
         val target = messenger(context)
         val rid = ids.incrementAndGet()
         val done = CountDownLatch(1)
@@ -102,6 +106,7 @@ object YouTubeCompanion {
                 putInt("durationSec", (track.durationMs / 1000).toInt())
                 track.youtubeId?.let { putString("videoId", it) }
                 putBoolean("urgent", urgent)
+                avoid?.let { putString("avoid", it); putInt("itag", itag) }
                 putLong("deadline", System.currentTimeMillis() + timeoutMs)
             }
             replyTo = replyMessenger
@@ -146,25 +151,45 @@ object YouTubeCompanion {
     }
 
     /** Songs from YouTube Music for the search screen; empty when the companion can't answer. */
-    fun search(context: Context, query: String, limit: Int = 20, timeoutMs: Long = 8_000L): List<Song> {
-        val target = runCatching { messenger(context) }.getOrNull() ?: return emptyList()
+    fun search(context: Context, query: String, limit: Int = 20, timeoutMs: Long = 8_000L): List<Song> =
+        songs(context, 3, timeoutMs, "search") { putString("query", query); putInt("limit", limit) }.orEmpty()
+
+    /** The companion build that first answered radio requests; an older one would misread them. */
+    private const val RADIO_BUILD = 1013L
+
+    /** The installed companion can give YouTube Music's radio, and YouTube is switched on. */
+    fun hasRadio(context: Context): Boolean = usable(context) && runCatching {
+        context.packageManager.getPackageInfo(PACKAGE, 0).longVersionCode >= RADIO_BUILD
+    }.getOrDefault(false)
+
+    /** What YouTube Music would play after [seed], in its order; null when it could not be asked. */
+    fun radio(context: Context, seed: Track, timeoutMs: Long = 15_000L): List<Song>? =
+        songs(context, 4, timeoutMs, "radio for \"${seed.title}\"") {
+            putString("title", seed.title)
+            putString("artist", seed.artist)
+            putInt("durationSec", (seed.durationMs / 1000).toInt())
+            seed.youtubeId?.let { putString("videoId", it) }
+        }
+
+    private fun songs(context: Context, what: Int, timeoutMs: Long, label: String, ask: Bundle.() -> Unit): List<Song>? {
+        val target = runCatching { messenger(context) }.getOrNull() ?: return null
         val rid = ids.incrementAndGet()
         val done = CountDownLatch(1)
         var answer: Bundle? = null
         pending[rid] = { answer = it; done.countDown() }
         try {
-            target.send(Message.obtain(null, 3).apply {
-                data = Bundle().apply { putInt("rid", rid); putString("query", query); putInt("limit", limit) }
+            target.send(Message.obtain(null, what).apply {
+                data = Bundle().apply { putInt("rid", rid); ask() }
                 replyTo = replyMessenger
             })
-            if (!done.await(timeoutMs, TimeUnit.MILLISECONDS)) return emptyList()
+            if (!done.await(timeoutMs, TimeUnit.MILLISECONDS)) { DLog.i(TAG, "$label: took too long"); return null }
         } catch (e: Exception) {
-            return emptyList()
+            return null
         } finally {
             pending.remove(rid)
         }
-        val a = answer ?: return emptyList()
-        if (!a.getBoolean("ok")) { DLog.i(TAG, "search failed: ${a.getString("error")}"); return emptyList() }
+        val a = answer ?: return null
+        if (!a.getBoolean("ok")) { DLog.i(TAG, "$label failed: ${a.getString("error")}"); return null }
         @Suppress("DEPRECATION")
         val list = a.getParcelableArrayList<Bundle>("results").orEmpty()
         return list.mapNotNull { b ->

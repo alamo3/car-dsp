@@ -80,6 +80,29 @@ object TrackResolver {
     }
 
     /**
+     * The YouTube link [dead] stopped working partway through [track]: another link to the same
+     * stream from a different YouTube app (asking the same one again tends to end at the same
+     * place). It replaces the dead one everywhere. Null when there is none.
+     */
+    fun renewYouTube(context: Context, track: Track, dead: android.net.Uri): Resolved? {
+        forget(track)
+        val app = dead.getQueryParameter("c").orEmpty()
+        val itag = dead.getQueryParameter("itag")?.toIntOrNull() ?: 0
+        DLog.i("CabinEQ/Resolve", "\"${track.title}\": YouTube's link stopped working (from $app); asking another app")
+        return try {
+            val l = ResolverTestHooks.youtube?.let { f -> f(track, true) }
+                ?: YouTubeCompanion.resolve(context, track, avoid = app.ifBlank { "?" }, itag = itag)
+            Resolved(l.url, l.quality, l.headers, via = "YouTube")
+                .also { linkCache[track.mediaId] = Cached(it.url, it.quality, SystemClock.elapsedRealtime(), it.headers, it.via) }
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: Exception) {
+            DLog.i("CabinEQ/Resolve", "\"${track.title}\": no other link: ${e.message ?: e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    /**
      * YouTube links fetched ahead of time, apart from [linkCache]: a link waiting here does not
      * make the song play from YouTube — Nebula still gets its head start and its copy wins when
      * it has one. It only means that when YouTube is needed, it answers at once.

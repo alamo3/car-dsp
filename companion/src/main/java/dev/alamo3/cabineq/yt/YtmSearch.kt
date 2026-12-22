@@ -17,7 +17,7 @@ import java.net.URL
  */
 object YtmSearch {
     private const val TAG = "CabinEQYt/Ytm"
-    private const val URL_SEARCH = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+    private const val URL_API = "https://music.youtube.com/youtubei/v1/"
     /** The website's client version; refreshed from music.youtube.com if YouTube refuses this one. */
     @Volatile private var clientVersion = "1.20251101.01.00"
     /** Filters, as the website sends them: official songs, and videos (remixes, live, uploads). */
@@ -36,11 +36,18 @@ object YtmSearch {
     )
 
     fun search(query: String, limit: Int = 20, filter: String = SONGS): List<Song> {
-        val first = request(query, limit, filter)
-        if (first != null) return first
+        val json = post("search", JSONObject().put("query", query).put("params", filter)) ?: return emptyList()
+        val out = ArrayList<Song>()
+        collect(json) { item -> parse(item, filter == SONGS)?.let { if (out.none { s -> s.videoId == it.videoId }) out += it } }
+        return out.take(limit)
+    }
+
+    /** One request to YouTube Music as its website; null when it was refused. */
+    fun post(endpoint: String, body: JSONObject): JSONObject? {
+        request(endpoint, body)?.let { return it }
         // Refused: most likely an old client version. Read the current one off the website, once.
-        if (!refreshVersion()) return emptyList()
-        return request(query, limit, filter) ?: emptyList()
+        if (!refreshVersion()) return null
+        return request(endpoint, body)
     }
 
     private fun refreshVersion(): Boolean = runCatching {
@@ -56,17 +63,13 @@ object YtmSearch {
         true
     }.getOrDefault(false)
 
-    /** One search; null when YouTube refused it (as opposed to an empty answer). */
-    private fun request(query: String, limit: Int, filter: String): List<Song>? {
-        val body = JSONObject()
-            .put("context", JSONObject().put("client", JSONObject()
+    private fun request(endpoint: String, body: JSONObject): JSONObject? {
+        body.put("context", JSONObject().put("client", JSONObject()
                 .put("clientName", "WEB_REMIX")
                 .put("clientVersion", clientVersion)
                 .put("hl", "en")
                 .put("gl", "US")))
-            .put("query", query)
-            .put("params", filter)
-        val conn = (URL(URL_SEARCH).openConnection() as HttpURLConnection).apply {
+        val conn = (URL("$URL_API$endpoint?prettyPrint=false").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 8_000
             readTimeout = 10_000
@@ -81,13 +84,10 @@ object YtmSearch {
         try {
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
             if (conn.responseCode !in 200..299) {
-                Log.w(TAG, "search -> HTTP ${conn.responseCode}")
+                Log.w(TAG, "$endpoint -> HTTP ${conn.responseCode}")
                 return null
             }
-            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-            val out = ArrayList<Song>()
-            collect(json) { item -> parse(item, filter == SONGS)?.let { if (out.none { s -> s.videoId == it.videoId }) out += it } }
-            return out.take(limit)
+            return JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
         } finally {
             conn.disconnect()
         }

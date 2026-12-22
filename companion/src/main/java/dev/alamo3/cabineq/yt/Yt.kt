@@ -180,9 +180,32 @@ object Yt {
      * A playable link for a song. With [videoId] (a YouTube result the user tapped) that exact
      * video; otherwise the best match for title, artist and length.
      */
-    fun resolve(context: Context, title: String, artist: String?, durationSec: Int?, videoId: String? = null): Result {
+    fun resolve(
+        context: Context, title: String, artist: String?, durationSec: Int?, videoId: String? = null,
+        /** The YouTube app whose link just died, and the exact stream wanted instead (see [FastPath]). */
+        avoid: String? = null, itag: Int = 0,
+    ): Result {
         dailyCheck(context)
-        if (!videoId.isNullOrBlank()) { awaitReady(); return audioChecked(context, videoId) }
+        if (!videoId.isNullOrBlank()) return audioChecked(context, videoId, avoid, itag)
+        val id = idFor(context, title, artist, durationSec) ?: throw NotFound("No matching song on YouTube")
+        return try {
+            audioChecked(context, id, avoid, itag)
+        } catch (e: Exception) {
+            // This video can't be played: forget it, so the next try picks another one.
+            if (Failure.of(e.message) == Failure.UNAVAILABLE) forget(context, title, artist)
+            throw e
+        }
+    }
+
+    /** YouTube Music's radio for a song: by its video, or by finding the video first. */
+    fun radio(context: Context, title: String, artist: String?, durationSec: Int?, videoId: String?): List<YtmSearch.Song> {
+        val id = videoId?.takeIf { it.isNotBlank() } ?: idFor(context, title, artist, durationSec)
+            ?: throw NotFound("No matching song on YouTube")
+        return YtmRadio.songs(id)
+    }
+
+    /** The video for a song: the one chosen before, or searched for now. Null when there is none. */
+    private fun idFor(context: Context, title: String, artist: String?, durationSec: Int?): String? {
         val key = songKey(title, artist)
         var id = chosen[key]
         if (id == null) {
@@ -197,22 +220,15 @@ object Yt {
             // uploads, and a search that failed for a network reason must not stick for good.
             if (id.isNotEmpty()) save(context)
         }
-        awaitReady()
-        if (id.isEmpty()) throw NotFound("No matching song on YouTube")
-        return try {
-            audioChecked(context, id)
-        } catch (e: Exception) {
-            // This video can't be played: forget it, so the next try picks another one.
-            if (Failure.of(e.message) == Failure.UNAVAILABLE) forget(context, title, artist)
-            throw e
-        }
+        return id.ifEmpty { null }
     }
 
     /**
      * [audio], and when yt-dlp's error says it is out of date: update it on the spot and try once
      * more. A song that simply isn't there, or a dropped connection, never triggers an update.
      */
-    private fun audioChecked(context: Context, id: String): Result = FastPath.audio(id) ?: try {
+    private fun audioChecked(context: Context, id: String, avoid: String? = null, itag: Int = 0): Result = FastPath.audio(id, avoid, itag) ?: try {
+        awaitReady()        // only yt-dlp needs it: the fast path answers while Python is still unpacking
         audio(id)
     } catch (e: Exception) {
         val kind = Failure.of(e.message)

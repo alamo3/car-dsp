@@ -18,7 +18,11 @@ import java.util.concurrent.Executors
  *           what=2 (forget a wrong pick), data: title, artist?
  *           what=3 (search), data: rid, query, limit -> results: list of {videoId, title, artist,
  *                  album?, durationSec, thumbnail?}
- *  A resolve may carry videoId: that exact video, no search.
+ *           what=4 (radio), data: rid, title, artist?, durationSec, videoId? -> results as for search:
+ *                  what YouTube Music plays after that song. From build 1013; an older build would
+ *                  take it for a resolve, so CabinEQ checks the build first.
+ *  A resolve may carry videoId: that exact video, no search. After a link died partway it carries
+ *  avoid (the YouTube app that link came from) and itag (the stream to go on with).
  *  reply    what=1, data: rid, ok=true + url, headers (Bundle), quality, videoId, title, channel, durationSec
  *                         ok=false + error, notFound (Boolean)
  *
@@ -73,12 +77,22 @@ class ResolveService : Service() {
         val title = data.getString("title").orEmpty()
         val artist = data.getString("artist")
         if (what == 2) { Yt.forget(this, title, artist); return }
-        if (what == 3) { searchReply(data, replyTo); return }
+        if (what == 3) {
+            songsReply(data, replyTo) { Yt.searchSongs(data.getString("query").orEmpty(), data.getInt("limit", 20)) }
+            return
+        }
+        if (what == 4) {
+            songsReply(data, replyTo) {
+                Yt.radio(this, title, artist, data.getInt("durationSec", 0).takeIf { it > 0 }, data.getString("videoId"))
+            }
+            return
+        }
+        if (what != 1) return
         // The request's id, echoed so CabinEQ can match the answer to its question.
         val reply = Bundle().apply { putInt("rid", data.getInt("rid", -1)) }
         try {
             val sec = data.getInt("durationSec", 0).takeIf { it > 0 }
-            val r = Yt.resolve(this, title, artist, sec, data.getString("videoId"))
+            val r = Yt.resolve(this, title, artist, sec, data.getString("videoId"), data.getString("avoid"), data.getInt("itag", 0))
             reply.putBoolean("ok", true)
             reply.putString("url", r.url)
             reply.putBundle("headers", Bundle().apply { r.headers.forEach { (k, v) -> putString(k, v) } })
@@ -103,10 +117,10 @@ class ResolveService : Service() {
         replyTo?.let { send(it, reply) }
     }
 
-    private fun searchReply(data: Bundle, replyTo: Messenger?) {
+    private fun songsReply(data: Bundle, replyTo: Messenger?, find: () -> List<YtmSearch.Song>) {
         val reply = Bundle().apply { putInt("rid", data.getInt("rid", -1)) }
         try {
-            val songs = Yt.searchSongs(data.getString("query").orEmpty(), data.getInt("limit", 20))
+            val songs = find()
             reply.putBoolean("ok", true)
             reply.putParcelableArrayList("results", ArrayList(songs.map { s ->
                 Bundle().apply {

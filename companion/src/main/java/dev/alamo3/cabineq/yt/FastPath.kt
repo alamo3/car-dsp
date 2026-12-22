@@ -31,6 +31,12 @@ object FastPath {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
             mapOf("deviceMake" to "Apple", "deviceModel" to "RealityDevice17,1", "osName" to "visionOS", "osVersion" to "26.5.23O471"),
         ),
+        // YouTube Studio for iPhone, second as in Sonora's player: plain links too, no token.
+        Client(
+            "IOS_PRODUCER", 92, "0.147.945",
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            mapOf("deviceMake" to "Apple", "deviceModel" to "iPhone16,2", "osName" to "iPhone", "osVersion" to "18.3.2.22D82"),
+        ),
         Client(
             "ANDROID_VR", 28, "1.65.10",
             "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
@@ -60,7 +66,15 @@ object FastPath {
 
     @Synchronized private fun visitorData(refresh: Boolean = false): String? {
         if (!refresh && visitor != null && System.currentTimeMillis() - visitorAt < VISITOR_TTL_MS) return visitor
+        // The small page first (what the site's service worker loads), the home page if that changed.
         val v = runCatching {
+            val c = (URL("https://www.youtube.com/sw.js_data").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000; readTimeout = 5_000
+                setRequestProperty("User-Agent", CLIENTS[0].ua)
+            }
+            val text = try { c.inputStream.bufferedReader().use { it.readText() } } finally { c.disconnect() }
+            Regex("\"(Cg[A-Za-z0-9%_+=-]{20,})\"").find(text)?.groupValues?.get(1)
+        }.getOrNull() ?: runCatching {
             val c = (URL("https://www.youtube.com/").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6_000; readTimeout = 10_000
                 setRequestProperty("User-Agent", WEB_UA)
@@ -75,20 +89,26 @@ object FastPath {
         return v ?: visitor
     }
 
-    fun audio(id: String): Yt.Result? {
+    /**
+     * @param avoid the client whose link just stopped working: the others are asked
+     * @param itag  the exact stream wanted (0: the best). A song going on from the middle needs the
+     *              same file, byte for byte.
+     */
+    fun audio(id: String, avoid: String? = null, itag: Int = 0): Yt.Result? {
         why.set(null)
         if (System.currentTimeMillis() < offUntil) { why.set("resting after misses"); return null }
         val started = System.currentTimeMillis()
         val reasons = ArrayList<String>()
         var refreshed = false
         for (c in CLIENTS) {
-            var r: Any = try { fetch(id, c, visitorData()) } catch (e: Exception) {
+            if (c.name == avoid) continue
+            var r: Any = try { fetch(id, c, visitorData(), itag) } catch (e: Exception) {
                 "${e.javaClass.simpleName} ${e.message.orEmpty().take(80)}"
             }
             // Bot check: the visitor id may have gone stale; once with a fresh one.
             if (r is String && r.startsWith("LOGIN_REQUIRED") && !refreshed) {
                 refreshed = true
-                r = try { fetch(id, c, visitorData(refresh = true)) } catch (e: Exception) {
+                r = try { fetch(id, c, visitorData(refresh = true), itag) } catch (e: Exception) {
                     "${e.javaClass.simpleName} ${e.message.orEmpty().take(80)}"
                 }
             }
@@ -101,7 +121,10 @@ object FastPath {
         }
         why.set(reasons.joinToString("; ").take(300))
         Log.i(TAG, "$id: ${why.get()}")
-        if (++misses >= MISSES_TO_PAUSE) {
+        // Only YouTube turning the requests away counts: a video nobody may play says nothing about
+        // the next one, and neither does a stand-in that lacks one exact stream.
+        val turnedAway = reasons.any { r -> listOf("LOGIN_REQUIRED", "HTTP ", "refused").any { it in r } }
+        if (turnedAway && avoid == null && ++misses >= MISSES_TO_PAUSE) {
             offUntil = System.currentTimeMillis() + PAUSE_MS
             misses = 0
             Log.i(TAG, "missed $MISSES_TO_PAUSE in a row: yt-dlp only for 30 minutes")
@@ -110,7 +133,7 @@ object FastPath {
     }
 
     /** A [Yt.Result], or a String saying why not. */
-    private fun fetch(id: String, c: Client, visitorData: String?): Any {
+    private fun fetch(id: String, c: Client, visitorData: String?, itag: Int): Any {
         val t0 = System.currentTimeMillis()
         val client = JSONObject()
             .put("clientName", c.name)
@@ -152,10 +175,11 @@ object FastPath {
         if (audio.isEmpty()) return if (all.isNotEmpty()) "audio needs deciphering" else "no audio formats"
         // Opus first (as with yt-dlp), then AAC; the best of each. Not "drc" (dynamics-compressed) copies.
         val plain = audio.filter { !it.optBoolean("isDrc") }.ifEmpty { audio }
-        val f = plain.filter { "opus" in it.optString("mimeType") }.maxByOrNull { it.optInt("bitrate") }
+        val f = if (itag != 0) audio.firstOrNull { it.optInt("itag") == itag } ?: return "no itag $itag"
+        else plain.filter { "opus" in it.optString("mimeType") }.maxByOrNull { it.optInt("bitrate") }
             ?: plain.maxByOrNull { it.optInt("bitrate") } ?: return "no audio"
         val url = f.getString("url")
-        val code = opens(url, c.ua)
+        val code = opens(url, c.ua, f.optString("contentLength").toLongOrNull() ?: 0L)
         if (code != 200 && code != 206) return "link refused ($code)"
 
         val details = o.optJSONObject("videoDetails")
@@ -174,13 +198,17 @@ object FastPath {
         )
     }
 
-    /** The first two bytes, as the player will ask: a link YouTube refuses (403) fails here, not mid-song. */
-    private fun opens(url: String, ua: String): Int {
+    /**
+     * Two bytes from past the first megabyte (or the end of a shorter song): a link YouTube refuses
+     * fails here, not mid-song. Some links serve only the start, so the start would prove little.
+     */
+    private fun opens(url: String, ua: String, length: Long): Int {
+        val at = if (length > 2) minOf(length - 2, 2L * 1024 * 1024) else 0L
         val c = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 5_000
             readTimeout = 5_000
             setRequestProperty("User-Agent", ua)
-            setRequestProperty("Range", "bytes=0-1")
+            setRequestProperty("Range", "bytes=$at-${at + 1}")
         }
         return try { c.responseCode } catch (e: Exception) { -1 } finally { c.disconnect() }
     }

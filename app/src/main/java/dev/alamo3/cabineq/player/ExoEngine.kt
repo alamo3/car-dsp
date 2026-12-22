@@ -1115,7 +1115,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
      * for a link only when bytes actually have to come from the network.
      */
     private fun dataSources(): DataSource.Factory {
-        val resolving = ResolvingDataSource.Factory(http) { spec -> resolve(spec) }
+        val resolving = ResolvingDataSource.Factory(RangedDataSource.Factory(http, ::renewLink)) { spec -> resolve(spec) }
         val remote: DataSource.Factory = cache(context)?.let { cache ->
             CacheDataSource.Factory()
                 .setCache(cache)
@@ -1124,6 +1124,20 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         } ?: resolving
         val files = FileDataSource.Factory()
         return DataSource.Factory { BySchemeDataSource(files.createDataSource(), remote.createDataSource()) }
+    }
+
+    /** On a loading thread: a YouTube link was refused partway; the same song from another of its apps. */
+    private fun renewLink(dead: Uri): RangedDataSource.Fresh? {
+        val key = links.entries.firstOrNull { it.value.url == dead.toString() }?.key ?: return null
+        val track = tracksByKey[key] ?: return null
+        val got = try {
+            TrackResolver.renewYouTube(context, track, dead)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("cancelled")
+        } ?: return null
+        links[key] = Link(got.url, got.quality, SystemClock.elapsedRealtime(), got.headers, got.via)
+        return RangedDataSource.Fresh(Uri.parse(got.url), got.headers)
     }
 
     /**

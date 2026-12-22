@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit
  *
  * Candidates come from Deezer's public catalogue (fast, no key), fetched in parallel:
  *
+ *  S. YouTube Music's own radio for the *song* (through the companion app), the main source when
+ *     it is there: what people who play this song play next, not what is near its artist,
  *  A. the seed artist's top tracks — continuity with what is playing,
  *  C. the seed artist's Deezer radio and the top songs of similar artists,
  *  D. artists similar to your own favourites, so discovery follows your taste and not only the
@@ -42,7 +44,7 @@ object Radio {
     /** How long an artist's candidate pool is reused before it is fetched again. */
     private const val CACHE_TTL_MS = 6 * 3600_000L
     /** Artists whose pools are kept (in memory and on disk). */
-    private const val POOLS_KEPT = 12      // a few anchors and their exploration rings
+    private const val POOLS_KEPT = 16      // a few anchors and their exploration rings
     /** Matched songs the background matcher keeps ready among the best-ranked candidates. */
     private const val READY_TARGET = 30
     /** A pick prefers a ready song among this many of the best-ranked ones. */
@@ -69,7 +71,7 @@ object Radio {
         })
 
     /** [anchor]: the artist whose neighbourhood it came from (set when a session pools them). */
-    private class Candidate(val track: Track, val source: String, val anchor: String? = null)
+    private class Candidate(val track: Track, val source: String, val anchor: String? = null, val bonus: Float = 0f)
     private class Pool(val artist: String, val at: Long, val candidates: List<Candidate>)
 
     /** Pools by artist (lowercase), least recently used first. Guarded by [buildLock]. */
@@ -97,18 +99,50 @@ object Radio {
     /** Nebula lookups for an exploratory pick before settling for a familiar one. */
     private const val MAX_EXPLORE_TRIES = 2
 
-    private fun sessionFor(seedArtist: String): RadioSession {
+    /** The song each anchor stands for (artist, lowercase): what YouTube Music's radio starts from. */
+    private val anchorSongs = ConcurrentHashMap<String, Track>()
+
+    private fun sessionFor(seedArtist: String, seed: Track? = null): RadioSession {
         session?.let { if (it.seed.equals(seedArtist, ignoreCase = true)) return it }
         DLog.i(TAG, "session: new, anchored on $seedArtist")
+        anchorSongs.clear()
+        if (seed != null && primaryArtist(seed.artist) != null) anchorSongs[seedArtist.lowercase()] = seed
         return RadioSession(seedArtist).also { session = it }
     }
 
     /** Every anchor's pool together, each candidate tagged with its anchor. */
     private fun sessionCandidates(context: Context, s: RadioSession): List<Candidate>? {
         val all = s.anchors().flatMap { a ->
-            poolFor(context, a).orEmpty().map { Candidate(it.track, it.source, a) }
+            // First, so a song both sources know counts as YouTube Music's. Its order is its
+            // judgement: the lift shrinks down the list.
+            val station = songPool(context, a)
+            station.mapIndexed { i, c -> Candidate(c.track, c.source, a, STATION_LIFT * (1f - 0.6f * i / station.size)) } +
+                poolFor(context, a).orEmpty().map { Candidate(it.track, it.source, a) }
         }.distinctBy { key(it.track) }
         return all.ifEmpty { null }
+    }
+
+    /** How much a song from YouTube Music's radio is preferred over Deezer's guesses. */
+    private const val STATION_LIFT = 2.5f
+    /** Songs whose radio could not be fetched (key -> when to ask again). */
+    private val stationRetryAt = ConcurrentHashMap<String, Long>()
+    private const val STATION_RETRY_MS = 3 * 60_000L
+
+    /** YouTube Music's radio for the song [anchor] stands for; empty without a song or the companion. */
+    private fun songPool(context: Context, anchor: String): List<Candidate> {
+        val song = anchorSongs[anchor.lowercase()] ?: return emptyList()
+        loadCache(context)
+        val k = "~song:" + key(song)
+        val now = SystemClock.elapsedRealtime()
+        synchronized(buildLock) { pools[k]?.let { if (now - it.at < CACHE_TTL_MS) return it.candidates } }
+        if (stationRetryAt[k]?.let { now < it } == true) return emptyList()
+        val found = RadioTestHooks.station?.invoke(song)
+            ?: if (YouTubeCompanion.hasRadio(context)) YouTubeCompanion.radio(context, song)?.map { it.toTrack() } else null
+        val out = found.orEmpty().distinctBy { key(it) }.map { Candidate(it, "station", anchor) }
+        if (out.isEmpty()) { stationRetryAt[k] = now + STATION_RETRY_MS; return emptyList() }
+        synchronized(buildLock) { pools[k] = Pool(k, now, out) }
+        DLog.i(TAG, "YouTube Music's radio for \"${song.title}\": ${out.size} songs in ${SystemClock.elapsedRealtime() - now} ms")
+        return out
     }
 
     /**
@@ -121,6 +155,9 @@ object Radio {
         val artist = primaryArtist(track.artist)
         val level = Settings(context).radioAdventure
         val added = s.onSignal(kind, value, pick, artist, level, rnd.nextFloat())
+        // The radio follows songs, not only artists: this is the one the new anchor stands for. A
+        // liked song also takes over from an older one by the same artist.
+        if (artist != null && (added != null || kind == Taste.Kind.LIKE)) anchorSongs[artist.lowercase()] = track
         if (pick?.explore == true || added != null) {
             DLog.i(TAG, "session: ${kind.name.lowercase()} on \"${track.title}\"" +
                 (if (pick?.explore == true) " (an exploratory pick)" else "") +
@@ -130,7 +167,7 @@ object Radio {
         // Build the new neighbourhood ahead of the next pick.
         if (added != null) {
             val app = context.applicationContext
-            builders.execute { runCatching { poolFor(app, added) } }
+            builders.execute { runCatching { songPool(app, added) }; runCatching { poolFor(app, added) } }
         }
     }
 
@@ -160,6 +197,7 @@ object Radio {
             val pool = poolFor(context, a)?.map { Candidate(it.track, it.source, a) } ?: continue
             val got = choose(pool, MAX_EXPLORE_TRIES) ?: continue
             s.jumpTo(a)
+            anchorSongs[a.lowercase()] = got.second
             DLog.i(TAG, "session: ${RadioSession.JUMP_AFTER_SKIPS}+ skips in a row, jumping to $a; anchors ${s.anchors()}")
             return got
         }
@@ -170,7 +208,7 @@ object Radio {
         if (got != null) {
             DLog.i(TAG, "session: skips in a row and no favourites outside this style; trying the chart")
             // The chart song's artist leads if it lands: the session follows from there.
-            got.first.first.anchor?.let { s.jumpTo(it) }
+            got.first.first.anchor?.let { s.jumpTo(it); anchorSongs[it.lowercase()] = got.second }
         } else {
             // Don't try again on every pick (each try is several lookups): after the next skips.
             s.clearStreak()
@@ -248,7 +286,9 @@ object Radio {
                 DLog.i(TAG, "next: no artist to go on (seed \"${seed.title}\")")
                 return null
             }
-        val session = sessionFor(artist)
+        val session = sessionFor(artist, seed)
+        youtubeOk = RadioTestHooks.station != null || YouTubeCompanion.usable(context)
+        youtubeAlone = Settings(context).addonLink.isBlank()
         val level = Settings(context).radioAdventure
         val candidates = sessionCandidates(context, session) ?: poolFor(context, artist) ?: run {
             DLog.i(TAG, "next: no related songs for $artist")
@@ -286,6 +326,7 @@ object Radio {
                     AddonMatch.Outcome.NotFound -> {
                         unmatched[k] = System.currentTimeMillis()
                         DLog.i(TAG, "not on Nebula: ${c.first.track.title} (${c.first.track.artist})")
+                        readyCopy(c.first.track)?.let { return c to it }      // YouTube has it
                     }
                     is AddonMatch.Outcome.Failed ->
                         DLog.i(TAG, "Nebula did not answer for ${c.first.track.title}: ${r.error.javaClass.simpleName}")
@@ -323,6 +364,7 @@ object Radio {
             "artist" -> if (primaryArtist(t.artist)?.lowercase() == currentKey) "same artist" else "more from ${t.artist}"
             "scene" -> "another artist from the same playlists"
             "similar" -> "similar to $anchor"
+            "station" -> "goes with ${anchorSongs[anchor.lowercase()]?.title?.let { "“$it”" } ?: anchor}"
             "explore" -> "a step further out from $anchor"
             else -> "similar to artists you play"
         }
@@ -347,7 +389,9 @@ object Radio {
                 DLog.i(TAG, "recommend: no seed yet")
                 return emptyList()
             }
-        val candidates = poolFor(context, seedArtist) ?: run {
+        // The radio's own songs when it is on; a home page that opens cold uses Deezer's.
+        val candidates = session?.takeIf { it.seed.equals(seedArtist, ignoreCase = true) }?.let { sessionCandidates(context, it) }
+            ?: poolFor(context, seedArtist) ?: run {
             DLog.i(TAG, "recommend: no pool for $seedArtist")
             return emptyList()
         }
@@ -362,15 +406,18 @@ object Radio {
         // if the pool is thin. Discovered songs are matched to Nebula when tapped.
         val out = ArrayList<Track>(count)
         val perArtist = HashMap<String, Int>()
+        val shown = HashSet<String>()
         for (cap in 1..2) {
             for ((candidate, _) in ranked) {
                 if (out.size >= count) break
-                if (candidate.track in out) continue
+                if (key(candidate.track) in shown) continue
                 if (isUnmatched(key(candidate.track))) continue
                 val a = primaryArtist(candidate.track.artist)?.lowercase().orEmpty()
                 if ((perArtist[a] ?: 0) >= cap) continue
                 perArtist[a] = (perArtist[a] ?: 0) + 1
-                out += candidate.track
+                shown += key(candidate.track)
+                // Without its YouTube video, so that a tap still tries Nebula's copy first.
+                out += candidate.track.copy(youtubeId = null)
             }
         }
         return out
@@ -418,6 +465,7 @@ object Radio {
                 score += when (candidate.source) {
                     "similar", "taste" -> 1.0f
                     "scene" -> 0.6f
+                    "station" -> candidate.bonus
                     else -> 0f
                 }
                 // Continuity: the same artist is a small plus, but never a lock-in.
@@ -462,8 +510,13 @@ object Radio {
     /** The playable copy of [t] if there is one without a request: its own, or a match. */
     private fun readyCopy(t: Track): Track? {
         if (t.sourceId != null || t.streamUrl != null) return t
-        return matched[key(t)]
+        matched[key(t)]?.let { return it }
+        // Nebula was asked and has no copy, but this came from YouTube Music, so it plays from there.
+        return if (t.youtubeId != null && youtubeOk && (youtubeAlone || isUnmatched(key(t)))) t else null
     }
+    @Volatile private var youtubeOk = false
+    /** No Nebula link is set: YouTube is the only source. */
+    @Volatile private var youtubeAlone = false
 
     /**
      * A matched copy that turned out unplayable (Nebula 404s it, or has no copy): forget the match
@@ -713,4 +766,9 @@ object Radio {
             .trim()
         return head.ifBlank { raw.trim() }.ifBlank { null }
     }
+}
+
+internal object RadioTestHooks {
+    /** Stands in for YouTube Music's radio (null in the app). */
+    @Volatile var station: ((Track) -> List<Track>)? = null
 }

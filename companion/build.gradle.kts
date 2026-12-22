@@ -74,9 +74,13 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     lint { abortOnError = false }
+    testOptions { unitTests.isReturnDefaultValues = true }
 }
 
 dependencies {
     // Wraps the real yt-dlp (the name is historical); yt-dlp itself updates from its GitHub releases.
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")    // the framework's is a stub off the phone
 }

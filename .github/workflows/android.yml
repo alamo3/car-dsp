@@ -39,7 +39,7 @@ jobs:
 
       # Before any APK exists: a broken matcher, ranker or API client stops the release.
       - name: Unit tests
-        run: ./gradlew --no-daemon :app:testDebugUnitTest
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :companion:testDebugUnitTest
 
       - name: Decode signing key
         if: env.HAS_SIGNING == 'true'
