@@ -48,14 +48,49 @@ object FastPath {
     private val why = ThreadLocal<String?>()
     fun lastMiss(): String? = why.get()
 
+    // ---- visitor data -------------------------------------------------------------------------
+    // Asked with no visitor identity, YouTube answered every request "Sign in to confirm you're not
+    // a bot" (LOGIN_REQUIRED), for both clients. yt-dlp passes because it first loads a YouTube page
+    // and sends the visitor id that page hands out (VISITOR_DATA, as X-Goog-Visitor-Id and in the
+    // client context). The same here, fetched once and kept for a few hours.
+    @Volatile private var visitor: String? = null
+    @Volatile private var visitorAt = 0L
+    private const val VISITOR_TTL_MS = 6 * 3600_000L
+    private const val WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+
+    @Synchronized private fun visitorData(refresh: Boolean = false): String? {
+        if (!refresh && visitor != null && System.currentTimeMillis() - visitorAt < VISITOR_TTL_MS) return visitor
+        val v = runCatching {
+            val c = (URL("https://www.youtube.com/").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6_000; readTimeout = 10_000
+                setRequestProperty("User-Agent", WEB_UA)
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                // Skip the cookie-consent interstitial (no visitor data on it) in the EU and elsewhere.
+                setRequestProperty("Cookie", "SOCS=CAI; CONSENT=YES+")
+            }
+            val html = try { c.inputStream.bufferedReader().use { it.readText() } } finally { c.disconnect() }
+            Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+        }.onFailure { Log.i(TAG, "visitor data: ${it.javaClass.simpleName} ${it.message}") }.getOrNull()
+        if (v != null) { visitor = v; visitorAt = System.currentTimeMillis() }
+        return v ?: visitor
+    }
+
     fun audio(id: String): Yt.Result? {
         why.set(null)
         if (System.currentTimeMillis() < offUntil) { why.set("resting after misses"); return null }
         val started = System.currentTimeMillis()
         val reasons = ArrayList<String>()
+        var refreshed = false
         for (c in CLIENTS) {
-            val r: Any = try { fetch(id, c) } catch (e: Exception) {
+            var r: Any = try { fetch(id, c, visitorData()) } catch (e: Exception) {
                 "${e.javaClass.simpleName} ${e.message.orEmpty().take(80)}"
+            }
+            // Bot check: the visitor id may have gone stale; once with a fresh one.
+            if (r is String && r.startsWith("LOGIN_REQUIRED") && !refreshed) {
+                refreshed = true
+                r = try { fetch(id, c, visitorData(refresh = true)) } catch (e: Exception) {
+                    "${e.javaClass.simpleName} ${e.message.orEmpty().take(80)}"
+                }
             }
             if (r is Yt.Result) {
                 misses = 0
@@ -75,7 +110,7 @@ object FastPath {
     }
 
     /** A [Yt.Result], or a String saying why not. */
-    private fun fetch(id: String, c: Client): Any {
+    private fun fetch(id: String, c: Client, visitorData: String?): Any {
         val t0 = System.currentTimeMillis()
         val client = JSONObject()
             .put("clientName", c.name)
@@ -83,6 +118,7 @@ object FastPath {
             .put("userAgent", c.ua)
             .put("hl", "en")
             .put("gl", "US")
+        visitorData?.let { client.put("visitorData", it) }
         c.extra.forEach { (k, v) -> client.put(k, v) }
         val body = JSONObject()
             .put("context", JSONObject().put("client", client))
@@ -99,6 +135,7 @@ object FastPath {
             setRequestProperty("X-YouTube-Client-Name", c.id.toString())
             setRequestProperty("X-YouTube-Client-Version", c.version)
             setRequestProperty("Origin", "https://www.youtube.com")
+            visitorData?.let { setRequestProperty("X-Goog-Visitor-Id", it) }
         }
         val o = try {
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
