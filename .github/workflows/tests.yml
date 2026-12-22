@@ -15,6 +15,12 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+      # Robolectric's Android image: Maven Central turns shared build machines away now and then.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('app/build.gradle.kts') }}
+          restore-keys: robolectric-
       - name: Unit and player scenario tests
         run: ./gradlew --no-daemon :app:testDebugUnitTest :companion:testDebugUnitTest
       - name: Test report
