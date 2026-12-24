@@ -53,6 +53,7 @@ class MainActivity : Activity() {
                 }
             }
         })
+        addPremiumTest(col, query)
         val root = ScrollView(this).apply { addView(col) }
         // Edge to edge (target 35): keep the content clear of the status and navigation bars.
         root.setOnApplyWindowInsetsListener { v, insets ->
@@ -68,6 +69,105 @@ class MainActivity : Activity() {
         }
         showStatus(null)
     }
+
+    // ---------------------------------------------------------------- Premium test
+
+    private var player: android.media.MediaPlayer? = null
+    private var normal: Yt.Result? = null
+    private var premium: Yt.Result? = null
+    private lateinit var account: Button
+    private lateinit var report: TextView
+
+    private fun addPremiumTest(col: LinearLayout, query: EditText) {
+        col.addView(TextView(this).apply {
+            text = "\nPremium test (experimental)\n\nSign in to see whether your account's 256 kbps streams " +
+                "work here. CabinEQ does not use the account yet. The sign-in stays on this phone and goes " +
+                "only to Google. YouTube does not allow apps like this one, so there is some risk to the account."
+            textSize = 15f
+        })
+        account = Button(this).apply {
+            setOnClickListener {
+                if (Account.signedIn()) Account.signOut { Premium.reset(); showAccount() }
+                else startActivity(android.content.Intent(this@MainActivity, SignInActivity::class.java))
+            }
+        }
+        col.addView(account)
+        col.addView(Button(this).apply {
+            text = "Test Premium with the song above"
+            setOnClickListener {
+                val q = query.text.toString().ifBlank { "Avicii - Wake Me Up" }
+                isEnabled = false
+                report.text = "Testing… the first time takes longest."
+                Thread {
+                    val text = runCatching { premiumTest(q) }.getOrElse { "Failed: ${it.message}" }
+                    runOnUiThread { isEnabled = true; report.text = text }
+                }.start()
+            }
+        })
+        report = TextView(this).apply { textSize = 14f; setTextIsSelectable(true) }
+        col.addView(report)
+        col.addView(LinearLayout(this).apply {
+            addView(Button(this@MainActivity).apply { text = "Play normal"; setOnClickListener { play(normal, "normal") } })
+            addView(Button(this@MainActivity).apply { text = "Play Premium"; setOnClickListener { play(premium, "Premium") } })
+            addView(Button(this@MainActivity).apply { text = "Stop"; setOnClickListener { stop() } })
+        })
+        col.addView(Button(this).apply {
+            text = "Copy result"
+            setOnClickListener {
+                getSystemService(android.content.ClipboardManager::class.java)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("Premium test", report.text))
+            }
+        })
+    }
+
+    private fun showAccount() {
+        account.text = if (Account.signedIn()) "Sign out of Google" else "Sign in to Google"
+    }
+
+    /** Asks for one song both ways, the account's twice: the first run sets things up. */
+    private fun premiumTest(q: String): String {
+        normal = null; premium = null
+        val id = Yt.videoFor(this, q.substringAfter(" - ").trim(), q.substringBefore(" - ", "").trim().ifBlank { null })
+        val out = StringBuilder()
+        val t0 = System.currentTimeMillis()
+        runCatching { Yt.resolve(this, q, null, null, videoId = id) }
+            .onSuccess { normal = it; out.append("${it.title} (${it.channel})\n\nNormal: ${it.quality}, ${System.currentTimeMillis() - t0} ms (${it.path})\n") }
+            .onFailure { out.append("Normal: failed, ${it.message?.take(200)}\n") }
+        for (run in 1..2) {
+            val r = runCatching { Premium.find(this, id) }
+            r.onSuccess { f ->
+                premium = f.result
+                if (run == 1) out.append("\nSigned in: ${f.result.quality}" +
+                    (if (f.premium) "" else " — NOT a Premium stream") + "\nOffered: ${f.offered}\n")
+                out.append(if (run == 1) "First time: " else "Again: ")
+                out.append("${f.steps.sumOf { it.second }} ms (${f.steps.joinToString { "${it.first} ${it.second}" }})\n")
+            }.onFailure { out.append("\nSigned in: failed, ${it.message?.take(300)}\n") }
+            if (r.isFailure) break
+        }
+        return out.toString()
+    }
+
+    private fun play(r: Yt.Result?, name: String) {
+        stop()
+        if (r == null) { report.append("\nNothing to play for $name: run the test first."); return }
+        val t0 = System.currentTimeMillis()
+        player = android.media.MediaPlayer().apply {
+            setAudioAttributes(android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            setOnPreparedListener { it.start(); report.append("\n$name: playing after ${System.currentTimeMillis() - t0} ms") }
+            setOnErrorListener { _, what, extra -> report.append("\n$name: player error $what/$extra"); true }
+            runCatching {
+                setDataSource(this@MainActivity, android.net.Uri.parse(r.url), r.headers)
+                prepareAsync()
+            }.onFailure { report.append("\n$name: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    private fun stop() { player?.release(); player = null }
+
+    override fun onResume() { super.onResume(); showAccount() }
+    override fun onDestroy() { stop(); super.onDestroy() }
 
     private fun showStatus(extra: String?) {
         val prefs = getSharedPreferences("yt", Context.MODE_PRIVATE)

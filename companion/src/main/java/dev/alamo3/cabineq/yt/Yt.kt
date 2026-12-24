@@ -239,6 +239,10 @@ object Yt {
         } else throw e
     }
 
+    /** The same song signed out and with the account, for the test on the main screen. */
+    fun videoFor(context: Context, title: String, artist: String?): String =
+        idFor(context, title, artist, null) ?: throw NotFound("No matching song on YouTube")
+
     /** Forgets the video chosen for a song (it turned out wrong or unplayable). */
     fun forget(context: Context, title: String, artist: String?) {
         chosen.remove(songKey(title, artist))
@@ -376,8 +380,10 @@ object Yt {
 
     private fun audio(id: String): Result {
         val req = YoutubeDLRequest("https://www.youtube.com/watch?v=$id")
-        // Opus first (best quality per bit), then AAC; never a video stream.
-        req.addOption("-f", "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio")
+        // Opus first (best quality per bit), then AAC, but not a thin Opus copy over a full AAC one,
+        // nor YouTube's evened-out ("drc") copies; never a video stream.
+        req.addOption("-f", "bestaudio[acodec=opus][abr>=80][format_id!*=drc]/bestaudio[ext=m4a][abr>=100][format_id!*=drc]/" +
+            "bestaudio[format_id!*=drc]/bestaudio")
         req.addOption("--dump-single-json")
         req.addOption("--no-playlist")
         // Warnings go to stderr (not the JSON) and say why a run is slow: kept for the log.

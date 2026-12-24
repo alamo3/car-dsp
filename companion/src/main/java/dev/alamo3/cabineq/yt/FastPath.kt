@@ -100,6 +100,7 @@ object FastPath {
         val started = System.currentTimeMillis()
         val reasons = ArrayList<String>()
         var refreshed = false
+        var poor: Poor? = null
         for (c in CLIENTS) {
             if (c.name == avoid) continue
             var r: Any = try { fetch(id, c, visitorData(), itag) } catch (e: Exception) {
@@ -112,6 +113,12 @@ object FastPath {
                     "${e.javaClass.simpleName} ${e.message.orEmpty().take(80)}"
                 }
             }
+            // Only a thin copy here: another app may be offered a better one.
+            if (r is Poor) {
+                if (poor == null || r.worth > poor.worth) poor = r
+                reasons.add("${c.name}: only ${r.result.quality}")
+                continue
+            }
             if (r is Yt.Result) {
                 misses = 0
                 Log.i(TAG, "$id via ${c.name} in ${System.currentTimeMillis() - started} ms")
@@ -119,6 +126,7 @@ object FastPath {
             }
             reasons.add("${c.name}: $r")
         }
+        poor?.let { misses = 0; return it.result }
         why.set(reasons.joinToString("; ").take(300))
         Log.i(TAG, "$id: ${why.get()}")
         // Only YouTube turning the requests away counts: a video nobody may play says nothing about
@@ -132,7 +140,10 @@ object FastPath {
         return null
     }
 
-    /** A [Yt.Result], or a String saying why not. */
+    /** A playable answer, but of low quality: used when no other app has better. */
+    private class Poor(val result: Yt.Result, val worth: Int)
+
+    /** A [Yt.Result] (or [Poor]), or a String saying why not. */
     private fun fetch(id: String, c: Client, visitorData: String?, itag: Int): Any {
         val t0 = System.currentTimeMillis()
         val client = JSONObject()
@@ -170,21 +181,16 @@ object FastPath {
         val status = ps?.optString("status")
         if (status != "OK") return "$status ${ps?.optString("reason").orEmpty()}".trim()
         val formats = o.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return "no formats"
-        val all = (0 until formats.length()).map { formats.getJSONObject(it) }.filter { it.optString("mimeType").startsWith("audio/") }
+        val all = AudioPick.audio(formats)
         val audio = all.filter { it.optString("url").startsWith("https://") }
         if (audio.isEmpty()) return if (all.isNotEmpty()) "audio needs deciphering" else "no audio formats"
-        // Opus first (as with yt-dlp), then AAC; the best of each. Not "drc" (dynamics-compressed) copies.
-        val plain = audio.filter { !it.optBoolean("isDrc") }.ifEmpty { audio }
         val f = if (itag != 0) audio.firstOrNull { it.optInt("itag") == itag } ?: return "no itag $itag"
-        else plain.filter { "opus" in it.optString("mimeType") }.maxByOrNull { it.optInt("bitrate") }
-            ?: plain.maxByOrNull { it.optInt("bitrate") } ?: return "no audio"
+        else AudioPick.best(audio) ?: return "only evened-out copies"
         val url = f.getString("url")
         val code = opens(url, c.ua, f.optString("contentLength").toLongOrNull() ?: 0L)
         if (code != 200 && code != 206) return "link refused ($code)"
 
         val details = o.optJSONObject("videoDetails")
-        val codec = if ("opus" in f.optString("mimeType")) "OPUS" else "AAC"
-        val kbps = (f.optInt("averageBitrate").takeIf { it > 0 } ?: f.optInt("bitrate")) / 1000
         return Yt.Result(
             url = url,
             headers = mapOf("User-Agent" to c.ua),
@@ -192,10 +198,10 @@ object FastPath {
             title = details?.optString("title").orEmpty(),
             channel = details?.optString("author").orEmpty(),
             durationSec = details?.optString("lengthSeconds")?.toIntOrNull() ?: 0,
-            quality = "YouTube · $codec" + if (kbps > 0) " $kbps kbps" else "",
+            quality = AudioPick.label(f),
             ytMs = System.currentTimeMillis() - t0,
             path = "fast",
-        )
+        ).also { if (itag == 0 && AudioPick.worth(f) < AudioPick.POOR_KBPS) return Poor(it, AudioPick.worth(f)) }
     }
 
     /**

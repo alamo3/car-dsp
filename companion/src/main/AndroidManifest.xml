@@ -21,6 +21,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".SignInActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden" />
+
         <!-- Bound by CabinEQ. Exported, but every request is checked against the caller's
              package (see ResolveService): only CabinEQ gets an answer. -->
         <service

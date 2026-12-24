@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval'">
+<script src="lib.min.js"></script>
+<script>
+function require(name) {
+  const found = (lib && lib.lib ? lib.lib : lib)[name];
+  if (!found) throw new Error("missing library: " + name);
+  return found;
+}
+</script>
+<script src="core.min.js"></script>
+<script>
+// player: the script's id. requests: [{type: "n" | "sig", challenges: [...]}].
+let prepared = { id: null, code: null };
+async function solve(call, player, requests) {
+  try {
+    let input;
+    if (prepared.id !== player) {
+      const saved = await fetch("prepared.js?id=" + player);
+      if (saved.ok) prepared = { id: player, code: await saved.text() };
+    }
+    if (prepared.id === player) {
+      input = { type: "preprocessed", preprocessed_player: prepared.code, requests };
+    } else {
+      const raw = await fetch("player.js?id=" + player);
+      if (!raw.ok) throw new Error("no player script");
+      input = { type: "player", player: await raw.text(), requests, output_preprocessed: true };
+    }
+    const out = jsc.default ? jsc.default(input) : jsc(input);
+    if (out.type === "error") throw new Error(out.error);
+    if (out.preprocessed_player) {
+      prepared = { id: player, code: out.preprocessed_player };
+      Bridge.prepared(player, out.preprocessed_player);
+    }
+    Bridge.done(call, JSON.stringify(out.responses));
+  } catch (e) {
+    Bridge.failed(call, String((e && e.message) || e).slice(0, 300));
+  }
+}
+</script>
