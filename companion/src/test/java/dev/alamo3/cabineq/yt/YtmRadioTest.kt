@@ -40,6 +40,20 @@ class YtmRadioTest {
         assertNull(p.next)
     }
 
+    @Test fun `a playlist - whole list from one source, proper artists from the other`() {
+        val listed = Yt.readListing(JSONObject("""{"title":"Drive","entries":[
+            {"id":"aaa","title":"Wake Me Up","channel":"Avicii - Topic","duration":247.0},
+            {"id":"x","title":"[Deleted video]","channel":null},
+            {"id":"ccc","title":"Bootleg","channel":"Some DJ","duration":null}]}"""))
+        val music = YtmRadio.Playlist(null, YtmRadio.parse(panel("playlistPanelRenderer", video("aaa", "Wake Me Up", "MUSIC_VIDEO_TYPE_ATV"), null)).songs)
+        val p = Yt.mergeListing(listed, music)
+        assertEquals("Drive", p.name)
+        assertEquals(listOf("aaa", "ccc"), p.songs.map { it.videoId })
+        assertEquals("True", p.songs[0].album)
+        assertEquals(listOf(true, false), p.songs.map { it.isSong })
+        assertEquals("either alone will do", 1, Yt.mergeListing(null, music).songs.size)
+    }
+
     @Test fun `an answer with no panel is empty, not a crash`() {
         assertEquals(0, YtmRadio.parse(JSONObject("""{"contents":{}}""")).songs.size)
     }

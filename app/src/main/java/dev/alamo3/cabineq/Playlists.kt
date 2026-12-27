@@ -20,6 +20,10 @@ import java.util.Locale
 object Playlists {
 
     /** One imported row, before it is matched against the catalogue. */
+    /** The playlist id in a shared YouTube or YouTube Music link; null for any other text. */
+    fun youtubeListId(text: String): String? =
+        Regex("""https?://(?:[a-z]+\.)?youtube\.com/\S*[?&]list=([A-Za-z0-9_-]+)""").find(text)?.groupValues?.get(1)
+
     data class Row(
         val artist: String?,
         val title: String,

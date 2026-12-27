@@ -299,9 +299,19 @@ object Taste {
 
     // ---------------------------------------------------------------- profile
 
+    @Volatile private var cachedLibrary = -1
+    /** What one playlist song says about its artist, and the most a playlist can say (a fresh like is 2.7). */
+    private const val LISTED_WEIGHT = 0.15f
+    private const val LISTED_CAP = 4f
+
     fun profile(context: Context): Profile {
         val v = version
-        cached?.let { if (cachedVersion == v) return it }
+        val lib = Library.version
+        cached?.let { if (cachedVersion == v && cachedLibrary == lib) return it }
+        // Read before taking our own lock: the library asks us about likes under its lock.
+        val listed = runCatching { Library.playlists(context) }.getOrDefault(emptyList())
+            .flatMap { it.tracks }.distinctBy { nameKey(it) }
+        val listedKeys = listed.flatMapTo(HashSet()) { keys(it) }
         val s = store(context)
         val now = System.currentTimeMillis()
         val tracks = HashMap<String, Float>()
@@ -340,6 +350,8 @@ object Taste {
                 // is there for shows once other songs of theirs come up.
                 val credits = dev.alamo3.cabineq.music.SongKey.credits(null, e.artist).mapNotNull { n -> artistKey(n)?.let { it to n } }
                 credits.forEach { (k, n) -> knownArtists.add(k); artistNames[k] = n }
+                // An imported song that is in a playlist here is counted below instead.
+                if (e.kind == Kind.IMPORT && ks.any { it in listedKeys }) continue
                 val w = weight(e, now)
                 if (w == 0f) continue
                 ks.forEach { k -> tracks[k] = (tracks[k] ?: 0f) + w }
@@ -351,6 +363,21 @@ object Taste {
                 e.album?.lowercase()?.let { a -> albums[a] = (albums[a] ?: 0f) + w * 0.15f }
             }
         }
+        // The listener's playlists: a standing choice, so it does not fade like plays do, and it
+        // goes when the song or the playlist does. Capped, so a long playlist by one artist does
+        // not outweigh everything played since.
+        val inLists = HashMap<String, Int>()
+        for (t in listed) {
+            keys(t).forEach { heard.putIfAbsent(it, 1) }
+            for (n in dev.alamo3.cabineq.music.SongKey.credits(null, t.artist)) {
+                val a = artistKey(n) ?: continue
+                knownArtists.add(a)
+                artistNames.putIfAbsent(a, n)
+                inLists[a] = (inLists[a] ?: 0) + 1
+                songsFor.getOrPut(a) { HashSet() }.add(nameKey(t))
+            }
+        }
+        for ((a, n) in inLists) artists[a] = (artists[a] ?: 0f) + (n * LISTED_WEIGHT).coerceAtMost(LISTED_CAP)
         // One song says you like the song. That you like the artist takes a few: otherwise a single
         // liked collaboration makes a favourite of someone you never listen to.
         for (a in artists.keys.toList()) {
@@ -365,6 +392,7 @@ object Taste {
         val p = Profile(tracks, artists, albums, liked, disliked, skippedRecently, lastPlayed, heard, knownArtists, artistNames, blocked)
         cached = p
         cachedVersion = v
+        cachedLibrary = lib
         return p
     }
 

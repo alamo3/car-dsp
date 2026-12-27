@@ -204,6 +204,49 @@ object Yt {
         return YtmRadio.songs(id)
     }
 
+    /**
+     * A playlist's songs. yt-dlp knows the whole list and its name; YouTube Music's own answer has
+     * the proper artists and albums. Either alone will do.
+     */
+    fun playlist(listId: String, limit: Int): YtmRadio.Playlist {
+        require(listId.all { it.isLetterOrDigit() || it == '-' || it == '_' }) { "not a playlist link" }
+        val music = runCatching { YtmRadio.playlist(listId, limit) }
+            .onFailure { Log.w(TAG, "playlist from YouTube Music: ${it.message}") }.getOrNull()
+        val listed = runCatching {
+            awaitReady()
+            val req = YoutubeDLRequest("https://www.youtube.com/playlist?list=$listId")
+            req.addOption("--flat-playlist")
+            req.addOption("--dump-single-json")
+            req.addOption("--no-warnings")
+            req.addOption("--playlist-end", limit.toString())
+            readListing(JSONObject(run(req)))
+        }.onFailure { Log.w(TAG, "playlist from yt-dlp: ${it.message}") }.getOrNull()
+        val merged = mergeListing(listed, music)
+        if (merged.songs.isEmpty()) throw NotFound("Couldn't read that playlist. It has to be public or unlisted.")
+        return merged
+    }
+
+    internal fun readListing(o: JSONObject): YtmRadio.Playlist {
+        val entries = o.optJSONArray("entries")
+        val songs = (0 until (entries?.length() ?: 0)).mapNotNull { i ->
+            val e = entries!!.optJSONObject(i) ?: return@mapNotNull null
+            fun s(k: String) = if (e.isNull(k)) "" else e.optString(k)
+            val id = s("id").ifBlank { return@mapNotNull null }
+            val title = s("title").ifBlank { return@mapNotNull null }
+            if (title == "[Private video]" || title == "[Deleted video]") return@mapNotNull null
+            val channel = s("channel").ifBlank { s("uploader") }
+            YtmSearch.Song(id, title, channel.removeSuffix(" - Topic"), null, e.optDouble("duration", 0.0).takeIf { it > 0 }?.toInt(),
+                "https://i.ytimg.com/vi/$id/hqdefault.jpg", isSong = channel.endsWith(" - Topic"))
+        }
+        return YtmRadio.Playlist(o.optString("title").takeIf { it.isNotBlank() }, songs)
+    }
+
+    internal fun mergeListing(listed: YtmRadio.Playlist?, music: YtmRadio.Playlist?): YtmRadio.Playlist {
+        val better = music?.songs.orEmpty().associateBy { it.videoId }
+        val songs = listed?.songs.orEmpty().map { better[it.videoId] ?: it } + music?.songs.orEmpty()
+        return YtmRadio.Playlist(listed?.name ?: music?.name, songs.distinctBy { it.videoId })
+    }
+
     /** The video for a song: the one chosen before, or searched for now. Null when there is none. */
     private fun idFor(context: Context, title: String, artist: String?, durationSec: Int?): String? {
         val key = songKey(title, artist)

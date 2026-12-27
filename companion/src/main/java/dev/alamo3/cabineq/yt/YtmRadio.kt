@@ -14,7 +14,26 @@ import org.json.JSONObject
 object YtmRadio {
     private const val TAG = "CabinEQYt/Radio"
 
-    class Page(val songs: List<YtmSearch.Song>, val next: String?)
+    class Page(val songs: List<YtmSearch.Song>, val next: String?, val title: String? = null)
+    class Playlist(val name: String?, val songs: List<YtmSearch.Song>)
+
+    /** A public or unlisted playlist's songs, as the website queues them when it is played. */
+    fun playlist(listId: String, limit: Int): Playlist {
+        val out = LinkedHashMap<String, YtmSearch.Song>()
+        var name: String? = null
+        var token: String? = null
+        for (page in 0 until MAX_PLAYLIST_PAGES) {
+            val body = JSONObject().put("playlistId", listId).put("isAudioOnly", true).put("enablePersistentPlaylistPanel", true)
+            token?.let { body.put("continuation", it) }
+            val got = parse(YtmSearch.post("next", body) ?: break)
+            name = name ?: got.title
+            val before = out.size
+            got.songs.forEach { out.putIfAbsent(it.videoId, it) }
+            token = got.next
+            if (token == null || out.size >= limit || out.size == before) break
+        }
+        return Playlist(name, out.values.take(limit))
+    }
 
     /** Up to [limit] songs that go with [videoId], in YouTube Music's order, without the song itself. */
     fun songs(videoId: String, limit: Int = 75): List<YtmSearch.Song> {
@@ -50,10 +69,11 @@ object YtmRadio {
         val songs = (0 until items.length()).mapNotNull { i -> items.optJSONObject(i)?.let(::entry)?.let(::song) }
         val conts = panel.optJSONArray("continuations")
         val next = (0 until (conts?.length() ?: 0)).firstNotNullOfOrNull { i ->
-            conts!!.optJSONObject(i)?.optJSONObject("nextRadioContinuationData")
+            conts!!.optJSONObject(i)?.let { it.optJSONObject("nextRadioContinuationData") ?: it.optJSONObject("nextContinuationData") }
                 ?.optString("continuation")?.takeIf { it.isNotBlank() }
         }
-        return Page(songs, next)
+        val title = (panel.opt("title") as? String ?: text(panel.optJSONObject("title"))).takeIf { it.isNotBlank() }
+        return Page(songs, next, title)
     }
 
     /** The entry's video. One listed as a music video often carries the plain song beside it: that one. */
@@ -124,4 +144,5 @@ object YtmRadio {
     }
 
     private const val MAX_PAGES = 3
+    private const val MAX_PLAYLIST_PAGES = 25
 }

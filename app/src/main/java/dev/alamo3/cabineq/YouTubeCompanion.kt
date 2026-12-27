@@ -138,7 +138,7 @@ object YouTubeCompanion {
         return Link(a.getString("url")!!, headers, a.getString("quality") ?: "YouTube", a.getString("videoId").orEmpty())
     }
 
-    class Song(val videoId: String, val title: String, val artist: String, val album: String?, val durationSec: Int, val thumbnail: String?) {
+    class Song(val videoId: String, val title: String, val artist: String, val album: String?, val durationSec: Int, val thumbnail: String?, val isVideo: Boolean = false) {
         fun toTrack() = Track(
             title = title,
             artist = artist,
@@ -171,7 +171,25 @@ object YouTubeCompanion {
             seed.youtubeId?.let { putString("videoId", it) }
         }
 
-    private fun songs(context: Context, what: Int, timeoutMs: Long, label: String, ask: Bundle.() -> Unit): List<Song>? {
+    private const val PLAYLIST_BUILD = 1015L
+    const val PLAYLIST_LIMIT = 500      // more would not fit through Android's message size
+
+    fun hasPlaylists(context: Context): Boolean = runCatching {
+        context.packageManager.getPackageInfo(PACKAGE, 0).longVersionCode >= PLAYLIST_BUILD
+    }.getOrDefault(false)
+
+    /** The name and songs of a public or unlisted playlist; null when it could not be read. */
+    fun playlist(context: Context, listId: String): Pair<String?, List<Track>>? {
+        var name: String? = null
+        val songs = songs(context, 5, 120_000L, "playlist", { name = it.getString("name") }) {
+            putString("list", listId); putInt("limit", PLAYLIST_LIMIT)
+        } ?: return null
+        // A listed song goes by its name, so Nebula's lossless copy is tried first; an upload that
+        // only exists on YouTube keeps its video.
+        return name to songs.map { s -> s.toTrack().let { if (s.isVideo) it else it.copy(youtubeId = null) } }
+    }
+
+    private fun songs(context: Context, what: Int, timeoutMs: Long, label: String, more: (Bundle) -> Unit = {}, ask: Bundle.() -> Unit): List<Song>? {
         val target = runCatching { messenger(context) }.getOrNull() ?: return null
         val rid = ids.incrementAndGet()
         val done = CountDownLatch(1)
@@ -190,12 +208,13 @@ object YouTubeCompanion {
         }
         val a = answer ?: return null
         if (!a.getBoolean("ok")) { DLog.i(TAG, "$label failed: ${a.getString("error")}"); return null }
+        more(a)
         @Suppress("DEPRECATION")
         val list = a.getParcelableArrayList<Bundle>("results").orEmpty()
         return list.mapNotNull { b ->
             val id = b.getString("videoId") ?: return@mapNotNull null
             Song(id, b.getString("title").orEmpty(), b.getString("artist").orEmpty(), b.getString("album"),
-                b.getInt("durationSec"), b.getString("thumbnail"))
+                b.getInt("durationSec"), b.getString("thumbnail"), b.getBoolean("video"))
         }
     }
 

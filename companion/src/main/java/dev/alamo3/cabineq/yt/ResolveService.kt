@@ -21,6 +21,8 @@ import java.util.concurrent.Executors
  *           what=4 (radio), data: rid, title, artist?, durationSec, videoId? -> results as for search:
  *                  what YouTube Music plays after that song. From build 1013; an older build would
  *                  take it for a resolve, so CabinEQ checks the build first.
+ *           what=5 (playlist, from build 1015), data: rid, list (the id), limit -> results as for
+ *                  search, plus name; an entry with video=true is an upload, not a listed song.
  *  A resolve may carry videoId: that exact video, no search. After a link died partway it carries
  *  avoid (the YouTube app that link came from) and itag (the stream to go on with).
  *  reply    what=1, data: rid, ok=true + url, headers (Bundle), quality, videoId, title, channel, durationSec
@@ -87,6 +89,12 @@ class ResolveService : Service() {
             }
             return
         }
+        if (what == 5) {
+            songsReply(data, replyTo) { reply ->
+                Yt.playlist(data.getString("list").orEmpty(), data.getInt("limit", 500)).also { reply.putString("name", it.name) }.songs
+            }
+            return
+        }
         if (what != 1) return
         // The request's id, echoed so CabinEQ can match the answer to its question.
         val reply = Bundle().apply { putInt("rid", data.getInt("rid", -1)) }
@@ -117,10 +125,10 @@ class ResolveService : Service() {
         replyTo?.let { send(it, reply) }
     }
 
-    private fun songsReply(data: Bundle, replyTo: Messenger?, find: () -> List<YtmSearch.Song>) {
+    private fun songsReply(data: Bundle, replyTo: Messenger?, find: (Bundle) -> List<YtmSearch.Song>) {
         val reply = Bundle().apply { putInt("rid", data.getInt("rid", -1)) }
         try {
-            val songs = find()
+            val songs = find(reply)
             reply.putBoolean("ok", true)
             reply.putParcelableArrayList("results", ArrayList(songs.map { s ->
                 Bundle().apply {
@@ -130,6 +138,7 @@ class ResolveService : Service() {
                     putString("album", s.album)
                     putInt("durationSec", s.durationSec ?: 0)
                     putString("thumbnail", s.thumbnail)
+                    if (!s.isSong) putBoolean("video", true)
                 }
             }))
         } catch (e: Exception) {

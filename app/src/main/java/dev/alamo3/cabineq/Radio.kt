@@ -391,14 +391,16 @@ object Radio {
     }
 
     /**
-     * The songs the home shelf starts from: the last one chosen, and two more out of what was
-     * lately liked or chosen. Those two change every few hours, so the shelf does too, while the
+     * The songs the home shelf starts from: the last one chosen, one lately liked or chosen, and
+     * one out of the listener's playlists. The last two change every few hours, so the shelf does too, while the
      * radios they lead to stay cached in between.
      */
     private fun shelfSeeds(context: Context): List<Track> {
         val history = Settings(context).playHistory()
-        val some = (Library.liked(context).take(25) + history.take(15)).distinctBy { key(it) }
-            .shuffled(java.util.Random(System.currentTimeMillis() / CACHE_TTL_MS))
+        val turn = java.util.Random(System.currentTimeMillis() / CACHE_TTL_MS)
+        val lately = (Library.liked(context).take(25) + history.take(15)).distinctBy { key(it) }.shuffled(turn).take(10)
+        val listed = Library.playlists(context).flatMap { it.tracks }.shuffled(turn).take(10)
+        val some = (0 until 10).flatMap { listOfNotNull(lately.getOrNull(it), listed.getOrNull(it)) }
         return (history.take(1) + some)
             .filter { lead(context, it) != null }
             .distinctBy { lead(context, it)!!.lowercase() }

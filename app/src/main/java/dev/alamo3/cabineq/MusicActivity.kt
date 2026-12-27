@@ -1659,11 +1659,12 @@ class MusicActivity : Activity() {
         page.addView(backRow())
         page.addView(Ui.text(this, "Import playlists", 24f, bold = true).apply { setPadding(0, dp(4), 0, dp(6)) })
         page.addView(Ui.text(this,
-            "YouTube Music has no public API for other apps, so use a transfer service: in " +
-                "Soundiiz or TuneMyMusic connect YouTube Music, then export a playlist to CSV or JSON " +
-                "and share the file here. Spotify users can use Exportify, which includes ISRCs and " +
-                "therefore matches almost exactly. You can also paste a list of \"Artist - Title\" lines.",
-            12f, Ui.TEXT_2, lines = 6).apply { setPadding(0, 0, 0, dp(12)) })
+            "YouTube Music: open the playlist, tap Share, and pick CabinEQ, or paste its link here. It " +
+                "has to be public or unlisted, and the CabinEQ YouTube app has to be installed.\n\n" +
+                "Anything else: a CSV or JSON file from Exportify (Spotify), Soundiiz or TuneMyMusic, or " +
+                "a pasted list of \"Artist - Title\" lines.\n\nPlaylists in your library steer your " +
+                "recommendations for as long as you keep them.",
+            12f, Ui.TEXT_2, lines = 12).apply { setPadding(0, 0, 0, dp(12)) })
 
         importText = EditText(this).apply {
             hint = "Paste a track list, or pick a file below"
@@ -1835,12 +1836,40 @@ class MusicActivity : Activity() {
         }
     }.getOrNull()
 
+    /** A YouTube (Music) playlist link: read by the companion, saved as it is. */
+    private fun importYouTube(listId: String) {
+        val problem = when {
+            listId == "LM" || listId == "LL" -> "Your liked songs are private on YouTube, so they can't be read from a link. Put them in an unlisted playlist and share that."
+            listId.startsWith("RD") -> "That is an automatic mix, not a playlist."
+            !YouTubeCompanion.hasPlaylists(this) -> "This needs the newest CabinEQ YouTube app: open it and tap “Check for an app update”."
+            else -> null
+        }
+        if (problem != null) { importStatus.text = problem; return }
+        val token = ++importToken
+        importStatus.text = "Reading the playlist… (up to a minute)"
+        importExecutor.execute {
+            val got = YouTubeCompanion.playlist(this, listId)
+            val saved = got?.takeIf { it.second.isNotEmpty() }?.let { (name, tracks) ->
+                runCatching { Library.createPlaylist(this, name ?: "YouTube playlist", tracks) }.getOrNull()
+            }
+            runOnUiThread {
+                if (token != importToken) return@runOnUiThread
+                lastImportStatus = if (saved == null) "Couldn't read that playlist. It has to be public or unlisted."
+                    else "Saved “${saved.name}” in your library: ${saved.tracks.size} songs." +
+                        (if (got.second.size >= YouTubeCompanion.PLAYLIST_LIMIT) " Only the first ${YouTubeCompanion.PLAYLIST_LIMIT} are taken." else "") +
+                        " Your recommendations follow it from now on."
+                importStatus.text = lastImportStatus
+            }
+        }
+    }
+
     private fun runImport(text: String, name: String = "Pasted list") {
         val raw = text.trim()
         if (raw.isBlank()) {
             importStatus.text = "Nothing to import."
             return
         }
+        Playlists.youtubeListId(raw)?.let { importYouTube(it); return }
         val link = settings.addonLink
         if (link.isBlank()) {
             importStatus.text = "Connect the search source first (Settings → Search source)."
@@ -2627,8 +2656,8 @@ class MusicActivity : Activity() {
             }
             page.addView(Ui.text(this,
                 "$signals signals, decayed over 14 days. " +
-                    "Recommendations follow what you are playing now, then what you finish.",
-                12f, Ui.TEXT_2, lines = 3).apply { setPadding(0, dp(6), 0, 0) })
+                    "Recommendations follow what you are playing now, what you finish and like, and your playlists.",
+                12f, Ui.TEXT_2, lines = 4).apply { setPadding(0, dp(6), 0, 0) })
             Radio.lastReason?.let {
                 page.addView(Ui.text(this, "Last pick: $it", 12f, Ui.ACCENT, lines = 2)
                     .apply { setPadding(0, dp(6), 0, 0) })

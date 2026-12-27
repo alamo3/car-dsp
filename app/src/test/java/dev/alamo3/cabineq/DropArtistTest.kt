@@ -55,6 +55,29 @@ class DropArtistTest {
         assertEquals(null, p.lead(song("Solo", "Zz Stranger")))
     }
 
+    @Test fun `a playlist teaches while it is kept, and not after`() {
+        val songs = (1..8).map { song("Listed $it", "Zz Playlisted") }
+        val p = Library.createPlaylist(app, "Zz list", songs)!!
+        val with = Taste.profile(app)
+        assertEquals("Zz Playlisted", with.topArtists(1).first().first)
+        assertTrue("already known, so the radio looks for others", with.heardCount(songs[0]) > 0)
+        // The import that made the playlist must not count on top of it.
+        Taste.importPlaylist(app, songs, "Zz list")
+        assertEquals(with.artistScore("Zz Playlisted"), Taste.profile(app).artistScore("Zz Playlisted"), 0.001f)
+        // A fresh favourite still comes first.
+        listOf("One", "Two", "Three").forEach { Taste.like(app, song(it, "Zz Favourite")) }
+        assertEquals("Zz Favourite", Taste.profile(app).topArtists(1).first().first)
+        Taste.forgetImports(app)
+        Library.deletePlaylist(app, p.id)
+        assertEquals(0f, Taste.profile(app).artistScore("Zz Playlisted"), 0.001f)
+    }
+
+    @Test fun `playlist links are recognised`() {
+        assertEquals("PLab_c-1", Playlists.youtubeListId("https://music.youtube.com/playlist?list=PLab_c-1&si=xyz"))
+        assertEquals("PLq", Playlists.youtubeListId("My mix https://www.youtube.com/watch?v=abc&list=PLq"))
+        assertEquals(null, Playlists.youtubeListId("Avicii - Levels\nhttps://example.com/?list=PLq"))
+    }
+
     @Test fun `the home shelf leaves a dropped artist out`() {
         RadioTestHooks.station = { s -> (1..20).map { song("${s.title} pick $it", if (it % 2 == 0) "Zz Dropped" else "Zz Artist ${s.title} $it") } }
         listOf("A", "B", "C").forEach { Settings(app).recordPlayed(song("Zz Own $it", "Zz Mine $it")) }
