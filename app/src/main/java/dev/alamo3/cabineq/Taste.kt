@@ -148,7 +148,7 @@ object Taste {
 
     // ---------------------------------------------------------------- blocked artists
 
-    /** Artists the listener said never to recommend, as they wrote them. */
+    /** Artists the listener dropped from recommendations, as they wrote them. */
     fun blockedArtists(context: Context): List<String> =
         synchronized(store(context)) { store(context).blocked.values.sorted() }
 
@@ -158,14 +158,16 @@ object Taste {
     }
 
     /**
-     * "Never play this artist": an explicit choice, unlike a dislike (which is about one song).
-     * Only recommendations are affected — search and your own playlists still play them.
+     * Drops an artist from recommendations: an explicit choice, unlike a dislike (which is about
+     * one song). They are not learned from, never lead anywhere, and their songs are not
+     * recommended, except one shared with an artist the listener does like (see
+     * [Profile.isBlocked]). Search and playlists still play them.
      */
     fun setArtistBlocked(context: Context, artist: String, blocked: Boolean) {
         val k = artistKey(artist) ?: return
         val s = store(context)
         synchronized(s) {
-            if (blocked) s.blocked[k] = artist.split(',').first().trim() else s.blocked.remove(k)
+            if (blocked) s.blocked[k] = artist.trim() else s.blocked.remove(k)
         }
         version++
         ui.removeCallbacks(saveTask)
@@ -316,6 +318,8 @@ object Taste {
         val knownArtists = HashSet<String>()
         /** Key -> the name as last seen, for display and for searching. */
         val artistNames = HashMap<String, String>()
+        /** The different songs that speak for each artist. */
+        val songsFor = HashMap<String, HashSet<String>>()
         synchronized(s) {
             liked = HashSet(s.liked)
             disliked = HashSet(s.disliked)
@@ -332,16 +336,29 @@ object Taste {
                 if (e.kind == Kind.PLAY || e.kind == Kind.LIKE || e.kind == Kind.IMPORT) {
                     ks.forEach { k -> heard[k] = (heard[k] ?: 0) + 1 }
                 }
-                val artistK = artistKey(e.artist)
-                artistK?.let { knownArtists.add(it); artistNames[it] = e.artist!!.split(',').first().trim() }
+                // Everyone credited, not just whoever is listed first: which of them the listener
+                // is there for shows once other songs of theirs come up.
+                val credits = dev.alamo3.cabineq.music.SongKey.credits(null, e.artist).mapNotNull { n -> artistKey(n)?.let { it to n } }
+                credits.forEach { (k, n) -> knownArtists.add(k); artistNames[k] = n }
                 val w = weight(e, now)
                 if (w == 0f) continue
                 ks.forEach { k -> tracks[k] = (tracks[k] ?: 0f) + w }
-                artistK?.let { a -> artists[a] = (artists[a] ?: 0f) + w * 0.45f }
+                val share = if (credits.size > 1) 0.7f else 1f
+                credits.forEach { (a, _) ->
+                    artists[a] = (artists[a] ?: 0f) + w * 0.45f * share
+                    if (w > 0f) songsFor.getOrPut(a) { HashSet() }.add(e.alt ?: e.key)
+                }
                 e.album?.lowercase()?.let { a -> albums[a] = (albums[a] ?: 0f) + w * 0.15f }
             }
         }
-        // No artist is ever banned outright. A disliked song is out for good; its artist only
+        // One song says you like the song. That you like the artist takes a few: otherwise a single
+        // liked collaboration makes a favourite of someone you never listen to.
+        for (a in artists.keys.toList()) {
+            val v = artists.getValue(a)
+            if (v > 0f) artists[a] = v * when (songsFor[a]?.size ?: 0) { 0, 1 -> 0.35f; 2 -> 0.7f; else -> 1f }
+        }
+        artists.keys.removeAll(blocked)
+        // No artist is ever banned outright, except by name. A disliked song is out for good; its artist only
         // takes a decaying penalty through the affinity above (-3.6 per dislike, fading over
         // weeks), which the radio caps, so their other songs can still come up.
         skippedRecently.removeAll(liked)
@@ -456,18 +473,37 @@ class Profile(
     private val artistNames: Map<String, String> = emptyMap(),
     private val blockedArtists: Set<String> = emptySet(),
 ) {
-    private fun artistKey(t: Track) = Taste.artistKey(t.artist)
-
     fun isLiked(t: Track): Boolean = Taste.keys(t).any { it in liked }
 
     /** This song was disliked. Its artist is not: see [Taste.profile]. */
     fun isDisliked(t: Track): Boolean = Taste.keys(t).any { it in disliked } || isBlocked(t)
 
-    /** By an artist the listener blocked — every credited artist counts, not just the first. */
+    /** The listener dropped this artist from recommendations. */
+    fun isDropped(name: String?): Boolean = Taste.artistKey(name)?.let { it in blockedArtists } == true
+
+    /**
+     * Features an artist the listener dropped, wherever they are credited. Not when the song is
+     * liked, or when it is shared with an artist they do like: dropping a guest should not take
+     * the favourite's songs away.
+     */
     fun isBlocked(t: Track): Boolean {
         if (blockedArtists.isEmpty()) return false
-        val names = t.artist?.split(',', '&')?.flatMap { it.split(Regex("(?i)\\s+(feat|ft|featuring|x)\\.?\\s+")) }.orEmpty()
-        return names.any { Taste.artistKey(it) in blockedArtists } || Taste.artistKey(t.artist) in blockedArtists
+        if (dev.alamo3.cabineq.music.SongKey.names(t.title, t.artist).none { isDropped(it) }) return false
+        if (isLiked(t)) return false
+        return credits(t).none { c -> !isDropped(c) && (artists[Taste.artistKey(c)] ?: 0f) > LIKES_ARTIST }
+    }
+
+    private fun credits(t: Track) = dev.alamo3.cabineq.music.SongKey.credits(t.title, t.artist)
+
+    /**
+     * Whose song this is to the listener: the credited artist they clearly like most, else the
+     * first one listed. Null when all of them were dropped.
+     */
+    fun lead(t: Track): String? {
+        val names = credits(t).filter { !isDropped(it) }
+        val first = names.firstOrNull() ?: return null
+        val best = names.maxByOrNull { artistScore(it) } ?: first
+        return if (artistScore(best) > artistScore(first) + LIKES_ARTIST) best else first
     }
 
     fun skippedRecently(t: Track): Boolean = !isLiked(t) && Taste.keys(t).any { it in skippedRecently }
@@ -479,7 +515,8 @@ class Profile(
     fun heardCount(t: Track): Int = Taste.keys(t).maxOf { heard[it] ?: 0 }
 
     /** Any history at all with this artist. */
-    fun knowsArtist(name: String?): Boolean = Taste.artistKey(name)?.let { it in knownArtists } == true
+    fun knowsArtist(name: String?): Boolean = 
+        dev.alamo3.cabineq.music.SongKey.credits(null, name).any { Taste.artistKey(it) in knownArtists }
 
     /** Decayed song-level evidence; the strongest of the song's keys. */
     fun trackAffinity(t: Track): Float =
@@ -494,14 +531,15 @@ class Profile(
         // Skipped in the last half hour: don't offer it again in this session.
         if (skippedRecently(t)) return -6f
         var s = trackAffinity(t)
-        artistKey(t)?.let { a -> s += (artists[a] ?: 0f) * 0.8f }
+        s += artistScore(t.artist) * 0.8f
         t.album?.trim()?.lowercase()?.let { a -> s += (albums[a] ?: 0f) * 0.2f }
         if (isLiked(t)) s += 6f
         return s
     }
 
+    /** For an artist line with several names: the one liked most counts. */
     fun artistScore(name: String?): Float =
-        Taste.artistKey(name)?.let { artists[it] } ?: 0f
+        dev.alamo3.cabineq.music.SongKey.credits(null, name).mapNotNull { artists[Taste.artistKey(it)] }.maxOrNull() ?: 0f
 
     /** Short, human explanation of why this track was picked. */
     fun why(t: Track, sessionArtists: Set<String>): String {
@@ -535,4 +573,9 @@ class Profile(
             .sortedByDescending { it.value }
             .take(n)
             .map { (artistNames[it.key] ?: it.key) to it.value }
+
+    private companion object {
+        /** More than one liked song's worth of evidence. */
+        const val LIKES_ARTIST = 1f
+    }
 }

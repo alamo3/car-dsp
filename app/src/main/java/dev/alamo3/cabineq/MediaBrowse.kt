@@ -473,12 +473,16 @@ object MediaBrowse {
         return built
     }
 
+    /** Recommendations changed by hand: build the row again next time. */
+    internal fun forgetForYou() { forYouCache = null }
+
     private fun buildForYou(context: Context): ForYou? {
         val history = Settings(context).playHistory()
         // Artists come from the catalog as "Daft Punk, Julian Casablancas" or "X feat. Y";
         // search only works well with the primary one, and the most-played artist lately is a
         // better seed than whatever played 30 seconds ago.
-        val artist = history.mapNotNull { primaryArtist(it.artist) }
+        val taste = Taste.profile(context)
+        val artist = history.mapNotNull { primaryArtist(taste.lead(it)) }
             .groupingBy { it }.eachCount()
             .entries.maxByOrNull { it.value }?.key ?: return null
         val addon = addon(context) ?: return null

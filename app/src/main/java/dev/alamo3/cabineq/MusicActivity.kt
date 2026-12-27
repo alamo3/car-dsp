@@ -555,7 +555,7 @@ class MusicActivity : Activity() {
             background(id, { Radio.recommend(this, 12) }) { picks ->
                 if (id != op || picks.isEmpty()) return@background
                 recommendedBox.addView(sectionTitle("Recommended for you"))
-                recommendedBox.addView(trackCarousel(picks) { i -> play(picks, i, "Recommended") })
+                recommendedBox.addView(trackCarousel(picks, changed = { if (id == op) renderHome() }) { i -> play(picks, i, "Recommended") })
             }
             background(id, { MediaBrowse.forYouContent(this) }) { fy ->
                 if (fy == null || id != op) return@background
@@ -776,13 +776,14 @@ class MusicActivity : Activity() {
     }
 
     /** A shelf of square song tiles, like the car's home screen. */
-    private fun trackCarousel(tracks: List<Track>, onClick: (Int) -> Unit): View {
+    private fun trackCarousel(tracks: List<Track>, changed: () -> Unit = {}, onClick: (Int) -> Unit): View {
         val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val size = dp(148)
         tracks.forEachIndexed { i, t ->
             val tile = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setOnClickListener { onClick(i) }
+                setOnLongClickListener { showTrackMenu(t, nowPlaying = false, changed = changed); true }
             }
             Ui.selectable(tile)
             val art = Ui.cover(this, size, dp(8).toFloat())
@@ -1108,10 +1109,10 @@ class MusicActivity : Activity() {
     // Library
 
     /** Actions for one song: from the player's "⋯" and from a long-press on a song row. */
-    private fun showTrackMenu(track: Track, nowPlaying: Boolean) {
+    private fun showTrackMenu(track: Track, nowPlaying: Boolean, changed: () -> Unit = {}) {
         val artist = track.artist?.split(',')?.first()?.trim()?.takeIf { it.isNotBlank() }
         val liked = Library.isLiked(this, track)
-        val blocked = artist != null && Taste.isArtistBlocked(this, artist)
+        val names = dev.alamo3.cabineq.music.SongKey.names(track.title, track.artist)
         val why = Radio.reasonFor(track)
         val labels = ArrayList<String>()
         val actions = ArrayList<() -> Unit>()
@@ -1125,14 +1126,18 @@ class MusicActivity : Activity() {
             }
         }
         if (track.sourceId != null) item("Start radio from this song") { play(listOf(track), 0, track.title, radio = track) }
-        if (artist != null) {
-            item(if (blocked) "Allow $artist in recommendations" else "Never recommend $artist") {
-                Taste.setArtistBlocked(this, artist, !blocked)
-                toast(if (blocked) "$artist can be recommended again" else "$artist won't be recommended")
-                // Blocking the artist that is playing from the radio moves on at once.
-                if (!blocked && nowPlaying && why != null) transport { player.next() }
-            }
+        // Everyone credited can be dropped, not only whoever is listed first.
+        val after = {
+            changed()
+            // The song playing is the radio's and is by someone just dropped: on to the next.
+            if (nowPlaying && why != null && Taste.profile(this).isBlocked(track)) transport { player.next() }
         }
+        if (names.size == 1) {
+            val dropped = Taste.isArtistBlocked(this, names[0])
+            item(if (dropped) "Allow ${names[0]} in recommendations" else "Drop ${names[0]} from recommendations") {
+                dropArtist(names[0], !dropped); after()
+            }
+        } else if (names.isNotEmpty()) item("Drop an artist from recommendations…") { chooseDropped(names, after) }
         if (why != null) {
             item("Why this song?") {
                 android.app.AlertDialog.Builder(this).setTitle(track.title)
@@ -1145,6 +1150,25 @@ class MusicActivity : Activity() {
             .setTitle(listOfNotNull(track.title, artist).joinToString(" — "))
             .setItems(labels.toTypedArray()) { _, which -> actions[which]() }
             .show()
+    }
+
+    private fun dropArtist(name: String, dropped: Boolean) {
+        player.setArtistDropped(name, dropped)
+        toast(if (dropped) "$name dropped from recommendations" else "$name can be recommended again")
+    }
+
+    /** Ticked artists are dropped. */
+    private fun chooseDropped(names: List<String>, changed: () -> Unit) {
+        val before = names.map { Taste.isArtistBlocked(this, it) }
+        val now = before.toBooleanArray()
+        android.app.AlertDialog.Builder(this).setTitle("Drop from recommendations")
+            .setMultiChoiceItems(names.toTypedArray(), now) { _, i, on -> now[i] = on }
+            .setPositiveButton("Done") { _, _ ->
+                val different = names.indices.filter { now[it] != before[it] }
+                different.forEach { dropArtist(names[it], now[it]) }
+                if (different.isNotEmpty()) changed()
+            }
+            .setNegativeButton("Cancel", null).show()
     }
 
     private fun choosePlaylist(track: Track) {
@@ -1163,9 +1187,11 @@ class MusicActivity : Activity() {
             }.show()
     }
 
-    private fun askPlaylistName(onName: (String) -> Unit) {
+    private fun askPlaylistName(onName: (String) -> Unit) = askName("New playlist", "Playlist name", "Create", onName)
+
+    private fun askName(title: String, hintText: String, ok: String, onName: (String) -> Unit) {
         val input = EditText(this).apply {
-            hint = "Playlist name"
+            hint = hintText
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         }
@@ -1173,8 +1199,8 @@ class MusicActivity : Activity() {
             setPadding(dp(20), dp(8), dp(20), 0)
             addView(input)
         }
-        android.app.AlertDialog.Builder(this).setTitle("New playlist").setView(frame)
-            .setPositiveButton("Create") { _, _ ->
+        android.app.AlertDialog.Builder(this).setTitle(title).setView(frame)
+            .setPositiveButton(ok) { _, _ ->
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) onName(name)
             }
@@ -2583,7 +2609,7 @@ class MusicActivity : Activity() {
         // What the recommender has learned, in plain words, with a way to wipe it.
         page.addView(sectionTitle("Taste"))
         val profile = Taste.profile(this)
-        val top = profile.topArtists(4)
+        val top = profile.topArtists(12)
         val signals = Taste.eventCount(this)
         if (top.isEmpty()) {
             page.addView(Ui.text(this,
@@ -2591,9 +2617,14 @@ class MusicActivity : Activity() {
                     "working after a handful of tracks.",
                 13f, Ui.TEXT_2, lines = 3))
         } else {
-            page.addView(Ui.text(this,
-                top.joinToString("\n") { (artist, score) -> "• $artist   ${String.format(Locale.US, "%.1f", score)}" },
-                13f, Ui.TEXT_2, lines = 6))
+            page.addView(Ui.text(this, "Artists steering your recommendations — tap one to drop them", 13f, Ui.TEXT_2, lines = 2))
+            for ((name, score) in top) {
+                page.addView(simpleRow(name, if (score >= 4f) "Strong" else if (score >= 1f) "Some" else "A little",
+                    android.R.drawable.ic_menu_close_clear_cancel) {
+                    dropArtist(name, true)
+                    renderSettings()
+                })
+            }
             page.addView(Ui.text(this,
                 "$signals signals, decayed over 14 days. " +
                     "Recommendations follow what you are playing now, then what you finish.",
@@ -2605,14 +2636,17 @@ class MusicActivity : Activity() {
         }
         val blocked = Taste.blockedArtists(this)
         if (blocked.isNotEmpty()) {
-            page.addView(Ui.text(this, "Never recommended — tap to allow again", 13f, Ui.TEXT_2).apply { setPadding(0, dp(12), 0, dp(4)) })
+            page.addView(Ui.text(this, "Dropped from recommendations — tap to allow again", 13f, Ui.TEXT_2).apply { setPadding(0, dp(12), 0, dp(4)) })
             for (name in blocked) {
-                page.addView(simpleRow(name, "Blocked artist", android.R.drawable.ic_menu_close_clear_cancel) {
-                    Taste.setArtistBlocked(this, name, false)
+                page.addView(simpleRow(name, "Dropped", android.R.drawable.ic_menu_close_clear_cancel) {
+                    dropArtist(name, false)
                     renderSettings()
                 })
             }
         }
+        page.addView(Ui.pill(this, "Drop another artist…", filled = false) {
+            askName("Drop from recommendations", "Artist name", "Drop") { name -> dropArtist(name, true); renderSettings() }
+        }, wrapLp(top = 10))
         page.addView(Ui.pill(this, "Forget what CabinEQ learned", filled = false) {
             Taste.reset(this)
             renderSettings()

@@ -116,7 +116,7 @@ object Radio {
             // First, so a song both sources know counts as YouTube Music's. Its order is its
             // judgement: the lift shrinks down the list.
             lifted(songPool(context, a), a) +
-                poolFor(context, a).orEmpty().map { Candidate(it.track, it.source, a) }
+                (if (Taste.profile(context).isDropped(a)) emptyList() else poolFor(context, a).orEmpty()).map { Candidate(it.track, it.source, a) }
         }.distinctBy { key(it.track) }
         return all.ifEmpty { null }
     }
@@ -164,7 +164,7 @@ object Radio {
     fun onSignal(context: Context, kind: Taste.Kind, track: Track, value: Float) {
         val s = session ?: return
         val pick = synchronized(picks) { Taste.keys(track).firstNotNullOfOrNull { picks[it] } }
-        val artist = primaryArtist(track.artist)
+        val artist = lead(context, track)
         val level = Settings(context).radioAdventure
         val added = s.onSignal(kind, value, pick, artist, level, rnd.nextFloat())
         // The radio follows songs, not only artists: this is the one the new anchor stands for. A
@@ -292,7 +292,7 @@ object Radio {
         currentArtist: String? = null,
     ): Track? {
         // A queue with no artist anywhere (untagged files) goes by what this phone plays most.
-        val artist = primaryArtist(seed.artist)
+        val artist = lead(context, seed)
             ?: Taste.profile(context).topArtists(1).firstOrNull()?.let { primaryArtist(it.first) }
             ?: run {
                 DLog.i(TAG, "next: no artist to go on (seed \"${seed.title}\")")
@@ -400,8 +400,8 @@ object Radio {
         val some = (Library.liked(context).take(25) + history.take(15)).distinctBy { key(it) }
             .shuffled(java.util.Random(System.currentTimeMillis() / CACHE_TTL_MS))
         return (history.take(1) + some)
-            .filter { primaryArtist(it.artist) != null }
-            .distinctBy { primaryArtist(it.artist)!!.lowercase() }
+            .filter { lead(context, it) != null }
+            .distinctBy { lead(context, it)!!.lowercase() }
             .take(SHELF_SEEDS)
     }
     private const val SHELF_SEEDS = 3
@@ -430,7 +430,7 @@ object Radio {
 
     /** The shelf without YouTube Music: what is near the artist of the moment. */
     private fun neighbours(context: Context, count: Int): List<Track> {
-        val seedArtist = Settings(context).radioSeed?.let { primaryArtist(it.artist) }
+        val seedArtist = Settings(context).radioSeed?.let { lead(context, it) }
             ?: Taste.profile(context).topArtists(1).firstOrNull()?.let { primaryArtist(it.first) }
             ?: run {
                 DLog.i(TAG, "recommend: no seed yet")
@@ -547,7 +547,7 @@ object Radio {
      * render does not spend a few seconds on a dozen addon calls.
      */
     fun warm(context: Context) {
-        val seedArtist = Settings(context).radioSeed?.let { primaryArtist(it.artist) }
+        val seedArtist = Settings(context).radioSeed?.let { lead(context, it) }
             ?: Taste.profile(context).topArtists(1).firstOrNull()?.let { primaryArtist(it.first) }
             ?: return
         runCatching { poolFor(context, seedArtist) }
@@ -609,7 +609,7 @@ object Radio {
      * when the radio is off.
      */
     fun prepare(context: Context, seed: Track?) {
-        val artist = primaryArtist(seed?.artist)
+        val artist = lead(context, seed)
             ?: Taste.profile(context).topArtists(1).firstOrNull()?.let { primaryArtist(it.first) }
             ?: return
         preparing = artist
@@ -814,6 +814,25 @@ object Radio {
     }
 
     /** "Daft Punk, Julian Casablancas" / "X feat. Y" -> "Daft Punk" (search needs the primary). */
+    /**
+     * The artist a song stands for here: the credited one the listener likes, not simply the first
+     * listed, and never one they dropped. A session keeps the one it started with.
+     */
+    private fun lead(context: Context, t: Track?): String? {
+        if (t == null) return null
+        val p = Taste.profile(context)
+        session?.seed?.let { s ->
+            if (!p.isDropped(s) && dev.alamo3.cabineq.music.SongKey.names(t.title, t.artist).any { it.equals(s, ignoreCase = true) }) return s
+        }
+        return primaryArtist(p.lead(t))
+    }
+
+    /** An artist was dropped: stop following them at once. */
+    fun artistDropped(name: String) {
+        session?.forget(name)
+        DLog.i(TAG, "dropped an artist; anchors ${session?.anchors()}")
+    }
+
     private fun primaryArtist(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         val head = raw

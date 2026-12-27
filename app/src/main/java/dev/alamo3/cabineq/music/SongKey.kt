@@ -29,6 +29,29 @@ object SongKey {
         name?.split(',')?.first()?.split(Regex("(?i)\\s+(feat|ft|featuring)\\.?\\s+"))?.first()
             ?.let(::simplify)?.ifBlank { null }
 
+    /** One act whose name has a comma in it. */
+    private val COMMA_NAMES = Regex("""(?i)\b(tyler, the creator|earth, wind (?:&|and) fire|crosby, stills)""")
+    private val CREDIT_SPLIT = Regex("""(?i)\s*[,;]\s*|\s+(?:feat|ft|featuring|vs|x)\.?\s+""")
+    private val TITLE_CREDIT = Regex("""(?i)(?:[(\[]\s*(?:feat|ft|featuring)\.?\s+([^)\]]+)[)\]]|\s(?:feat|ft|featuring)\.?\s+([^(\[]+)$)""")
+
+    /**
+     * Everyone credited on a song, as written, in order: the artist line, then "(feat. X)" in the
+     * title. "&" is not split in the artist line ("Above & Beyond" is one act).
+     */
+    fun credits(title: String?, artist: String?): List<String> {
+        val held = COMMA_NAMES.replace(artist.orEmpty()) { it.value.replace(',', '\u0001') }
+        val main = held.split(CREDIT_SPLIT).map { it.replace('\u0001', ',') }
+        val guests = title?.let { TITLE_CREDIT.find(it) }
+            ?.let { m -> m.groupValues[1].ifBlank { m.groupValues[2] } }
+            ?.split(Regex("""\s*[,&]\s*""")).orEmpty()
+        return (main + guests).map { it.trim() }.filter { artist(it) != null }.distinctBy { artist(it) }
+    }
+
+    /** [credits], and the two sides of an "A & B" as well: every name a listener might mean. */
+    fun names(title: String?, artist: String?): List<String> = credits(title, artist)
+        .flatMap { c -> if ('&' in c && !COMMA_NAMES.containsMatchIn(c)) listOf(c) + c.split('&').map { it.trim() } else listOf(c) }
+        .filter { artist(it) != null }.distinctBy { artist(it) }
+
     /** Lowercase, accents folded, punctuation gone, single spaces. */
     fun simplify(s: String): String = words(s).joinToString(" ")
 

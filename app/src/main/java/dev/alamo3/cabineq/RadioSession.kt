@@ -135,6 +135,13 @@ class RadioSession(seedArtist: String, private val now: () -> Long = System::cur
         nudge("a:" + artist.lowercase(), 1f)
     }
 
+    /** The listener dropped [artist]: the radio no longer follows them (the last anchor stays). */
+    @Synchronized
+    fun forget(artist: String) {
+        if (anchorList.size > 1) anchorList.removeAll { it.equals(artist, ignoreCase = true) }
+        if (anchorList.isEmpty()) anchorList.add(seed)
+    }
+
     fun clearStreak() { skipStreak = 0 }
 
     /** Drops anchors skipped well below zero (keeping at least one). */

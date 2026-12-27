@@ -485,6 +485,23 @@ class FilePlayer private constructor(private val context: Context) {
         persistPool.execute { runCatching { settings.recordPlayed(own) } }
     }
 
+    /** Drops [name] from recommendations (or allows them again), and from what the radio has queued. */
+    fun setArtistDropped(name: String, dropped: Boolean) {
+        Taste.setArtistBlocked(context, name, dropped)
+        MediaBrowse.forgetForYou()
+        if (!dropped) return
+        Radio.artistDropped(name)
+        radioPool.execute {
+            val profile = Taste.profile(context)
+            val gone = synchronized(eqLock) {
+                (currentIndex + 1 until queue.size).filter { queue[it].radio && profile.isBlocked(queue[it]) }.map { queueKeys[it] }
+            }
+            gone.forEach { removeUpcoming(it); radioKeys.remove(it) }
+            if (gone.isNotEmpty()) DLog.i(TAG, "Radio: removed ${gone.size} upcoming by a dropped artist")
+            extendRadioIfNeeded()
+        }
+    }
+
     /** What the listener asks for is their choice, even a song the radio once picked. */
     private fun chosen(tracks: List<Track>): List<Track> =
         if (tracks.none { it.radio }) tracks else tracks.map { it.copy(radio = false) }
