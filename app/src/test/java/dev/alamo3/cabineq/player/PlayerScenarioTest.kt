@@ -115,6 +115,30 @@ class PlayerScenarioTest {
         assertEquals("C", next()); assertInSync("after second next")
     }
 
+    private fun recent() = dev.alamo3.cabineq.MediaBrowse.recentTracks(app).map { it.title }
+
+    @Test fun `recently played has what was chosen and heard, not the queue or the radio's picks`() {
+        // Chosen C is still marked from an earlier radio: playing it makes it the listener's.
+        fp.play(listOf(song("A"), song("B"), song("C").copy(radio = true)), 0, "test")
+        until("A in the history") { "A" in recent() }
+        assertEquals("queued songs are not played songs", listOf("A"), recent())
+        fp.skipTo(2)
+        until("C in the history") { "C" in recent() }
+
+        // The same queue resumed with a radio pick in it, as after a restart.
+        fp.stop(); pump(200)
+        FilePlayer.resetForTests()
+        Settings(app).queueSnapshot = dev.alamo3.cabineq.QueueSnapshot("test", listOf(song("A"), song("R").copy(radio = true), song("D")), 1, 0)
+        fp = FilePlayer.get(app)
+        fp.play(fp.queue, 1, "test")
+        until("the radio's pick") { playing() == "R" && fp.state == FilePlayer.State.PLAYING }
+        pump(300)
+        assertEquals("a radio pick stays out", false, "R" in recent())
+        fp.skipTo(2)
+        until("D in the history") { "D" in recent() }
+        assertEquals("and stays out afterwards", false, "R" in recent())
+    }
+
     /** v0.1.134: a reorder and the skip raced, the screen and the sound split, next got stuck. */
     @Test fun `an unready next song is played after a ready one, in sync`() {
         notReady += "B"

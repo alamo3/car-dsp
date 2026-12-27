@@ -44,7 +44,7 @@ object Radio {
     /** How long an artist's candidate pool is reused before it is fetched again. */
     private const val CACHE_TTL_MS = 6 * 3600_000L
     /** Artists whose pools are kept (in memory and on disk). */
-    private const val POOLS_KEPT = 16      // a few anchors and their exploration rings
+    private const val POOLS_KEPT = 24      // a few anchors and their exploration rings
     /** Matched songs the background matcher keeps ready among the best-ranked candidates. */
     private const val READY_TARGET = 30
     /** A pick prefers a ready song among this many of the best-ranked ones. */
@@ -115,12 +115,14 @@ object Radio {
         val all = s.anchors().flatMap { a ->
             // First, so a song both sources know counts as YouTube Music's. Its order is its
             // judgement: the lift shrinks down the list.
-            val station = songPool(context, a)
-            station.mapIndexed { i, c -> Candidate(c.track, c.source, a, STATION_LIFT * (1f - 0.6f * i / station.size)) } +
+            lifted(songPool(context, a), a) +
                 poolFor(context, a).orEmpty().map { Candidate(it.track, it.source, a) }
         }.distinctBy { key(it.track) }
         return all.ifEmpty { null }
     }
+
+    private fun lifted(station: List<Candidate>, anchor: String): List<Candidate> =
+        station.mapIndexed { i, c -> Candidate(c.track, c.source, anchor, STATION_LIFT * (1f - 0.6f * i / station.size)) }
 
     /** How much a song from YouTube Music's radio is preferred over Deezer's guesses. */
     private const val STATION_LIFT = 2.5f
@@ -131,6 +133,10 @@ object Radio {
     /** YouTube Music's radio for the song [anchor] stands for; empty without a song or the companion. */
     private fun songPool(context: Context, anchor: String): List<Candidate> {
         val song = anchorSongs[anchor.lowercase()] ?: return emptyList()
+        return stationOf(context, song, anchor)
+    }
+
+    private fun stationOf(context: Context, song: Track, anchor: String): List<Candidate> {
         loadCache(context)
         val k = "~song:" + key(song)
         // The picker, the matcher and a new anchor's warm-up can all want it at once: one request.
@@ -385,10 +391,45 @@ object Radio {
     }
 
     /**
-     * Song-level recommendations for a home shelf: the same ranking as [next], but spaced so one
-     * artist cannot fill the row. Blocking like [next] — call it off the main thread.
+     * The songs the home shelf starts from: the last one chosen, and two more out of what was
+     * lately liked or chosen. Those two change every few hours, so the shelf does too, while the
+     * radios they lead to stay cached in between.
+     */
+    private fun shelfSeeds(context: Context): List<Track> {
+        val history = Settings(context).playHistory()
+        val some = (Library.liked(context).take(25) + history.take(15)).distinctBy { key(it) }
+            .shuffled(java.util.Random(System.currentTimeMillis() / CACHE_TTL_MS))
+        return (history.take(1) + some)
+            .filter { primaryArtist(it.artist) != null }
+            .distinctBy { primaryArtist(it.artist)!!.lowercase() }
+            .take(SHELF_SEEDS)
+    }
+    private const val SHELF_SEEDS = 3
+
+    /** YouTube Music's radio for each of [seeds], fetched side by side; the anchor is the song. */
+    private fun shelfStations(context: Context, seeds: List<Track>): List<Candidate> =
+        seeds.map { s -> s to builders.submit<List<Candidate>> { stationOf(context, s, key(s)) } }
+            .flatMap { (s, f) -> lifted(runCatching { f.get(20, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList()), key(s)) }
+            .distinctBy { key(it.track) }
+
+    /**
+     * Song-level recommendations for a home shelf: YouTube Music's radio for a few of the
+     * listener's own songs, in the same ranking as [next], taken in turn from each and spaced so
+     * one artist cannot fill the row. Deezer's neighbours of one artist only fill what is missing. Blocking like [next] — call it off the main thread.
      */
     fun recommend(context: Context, count: Int = 12): List<Track> {
+        val app = context.applicationContext
+        val stations = shelfStations(app, shelfSeeds(app))
+        val out = LinkedHashMap<String, Track>()
+        if (stations.isNotEmpty()) shelf(app, stations, null, count).forEach { out.putIfAbsent(key(it), it) }
+        val fromStations = out.size
+        if (out.size < count) neighbours(app, count).forEach { if (out.size < count) out.putIfAbsent(key(it), it) }
+        DLog.i(TAG, "recommend: $fromStations from YouTube Music's radios, ${out.size - fromStations} from Deezer")
+        return out.values.toList()
+    }
+
+    /** The shelf without YouTube Music: what is near the artist of the moment. */
+    private fun neighbours(context: Context, count: Int): List<Track> {
         val seedArtist = Settings(context).radioSeed?.let { primaryArtist(it.artist) }
             ?: Taste.profile(context).topArtists(1).firstOrNull()?.let { primaryArtist(it.first) }
             ?: run {
@@ -401,12 +442,21 @@ object Radio {
             DLog.i(TAG, "recommend: no pool for $seedArtist")
             return emptyList()
         }
+        return shelf(context, candidates, seedArtist, count)
+    }
+
+    private fun shelf(context: Context, candidates: List<Candidate>, seedArtist: String?, count: Int): List<Track> {
         // The player may not exist yet when the home page renders; the snapshot is the same queue.
         val queue = FilePlayer.peek()?.queue?.takeIf { it.isNotEmpty() }
             ?: Settings(context).queueSnapshot?.tracks.orEmpty()
         val exclude = queue.flatMap { identity(it) }.toHashSet()
         val session = queue.takeLast(5).mapNotNull { it.artist }.toSet()
-        val ranked = rank(context, candidates, exclude, session, queue.lastOrNull()?.artist, seedArtist)
+        val byRank = rank(context, candidates, exclude, session, queue.lastOrNull()?.artist, seedArtist)
+        // In turn from each starting song, best first, so one of them cannot take the whole row.
+        val lanes = byRank.groupBy { it.first.anchor }.values.toList()
+        val ranked = (0 until (lanes.maxOfOrNull { it.size } ?: 0)).flatMap { i -> lanes.mapNotNull { it.getOrNull(i) } }
+        // A song Nebula lacks can still be offered when YouTube has it.
+        val youtube = RadioTestHooks.station != null || YouTubeCompanion.usable(context)
         DLog.i(TAG, "recommend: ${queue.size} queued, ${ranked.size} ranked, first=${ranked.firstOrNull()?.first?.track?.title}")
         // One song per artist first (a discovery shelf should be a spread), then a second each
         // if the pool is thin. Discovered songs are matched to Nebula when tapped.
@@ -417,13 +467,14 @@ object Radio {
             for ((candidate, _) in ranked) {
                 if (out.size >= count) break
                 if (key(candidate.track) in shown) continue
-                if (isUnmatched(key(candidate.track))) continue
+                val onlyYouTube = isUnmatched(key(candidate.track))
+                if (onlyYouTube && (candidate.track.youtubeId == null || !youtube)) continue
                 val a = primaryArtist(candidate.track.artist)?.lowercase().orEmpty()
                 if ((perArtist[a] ?: 0) >= cap) continue
                 perArtist[a] = (perArtist[a] ?: 0) + 1
                 shown += key(candidate.track)
                 // Without its YouTube video, so that a tap still tries Nebula's copy first.
-                out += candidate.track.copy(youtubeId = null)
+                out += if (onlyYouTube) candidate.track else candidate.track.copy(youtubeId = null)
             }
         }
         return out

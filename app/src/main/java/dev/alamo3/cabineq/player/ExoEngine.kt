@@ -959,6 +959,7 @@ internal class ExoEngine(private val owner: FilePlayer, private val bridge: File
         if (skipped) {
             val at = p?.currentPosition ?: tickPositionMs
             if (p != null && p.playbackState != Player.STATE_IDLE && at > 0) Taste.onSkip(context, track, at, duration)
+            if (duration > 0 && at < duration / 4) bridge.leftEarly(track)
         } else {
             Taste.onComplete(context, track, duration, duration)
         }

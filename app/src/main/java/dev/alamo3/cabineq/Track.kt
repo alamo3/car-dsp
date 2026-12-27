@@ -33,6 +33,8 @@ data class Track(
     val isrc: String? = null,
     /** A YouTube video picked from YouTube search results: played through the companion as is. */
     val youtubeId: String? = null,
+    /** Queued by the radio, not chosen by the listener: kept out of "Recently played". */
+    val radio: Boolean = false,
 ) {
     enum class Source { ADDON, TORBOX }
 
@@ -63,6 +65,7 @@ data class Track(
         if (fileId != 0) put("fid", fileId)
         isrc?.let { put("isrc", it) }
         youtubeId?.let { put("yt", it) }
+        if (radio) put("radio", true)
     }
 
     companion object {
@@ -82,6 +85,7 @@ data class Track(
                 fileId = o.optInt("fid"),
                 isrc = o.optStringOrNull("isrc"),
                 youtubeId = o.optStringOrNull("yt"),
+                radio = o.optBoolean("radio"),
             )
         }
 

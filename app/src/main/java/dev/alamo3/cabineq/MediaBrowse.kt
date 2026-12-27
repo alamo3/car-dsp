@@ -637,14 +637,9 @@ object MediaBrowse {
     // ------------------------------------------------------------------ helpers
 
     internal fun recentTracks(context: Context): List<Track> {
-        val settings = Settings(context)
-        // History first (most recent play wins), then whatever is queued but not played yet.
-        // Using only history loses the queue you just built; using only the queue loses
-        // everything from previous sessions.
-        val history = settings.playHistory()
-        val queued = FilePlayer.peek()?.queue?.takeIf { it.isNotEmpty() }
-            ?: settings.queueSnapshot?.tracks.orEmpty()
-        return (history + queued)
+        // Only what was really played: the queue used to be added here, which listed the radio's
+        // upcoming picks as "recently played" before they had made a sound.
+        return Settings(context).playHistory()
             // Same recording can arrive as an album track, a single, a remaster… ISRC is the
             // only reliable identity; fall back to the title/artist pair when it is missing.
             .distinctBy { it.isrc ?: "${it.title.trim().lowercase()}|${it.artist?.trim()?.lowercase().orEmpty()}" }

@@ -274,6 +274,8 @@ class FilePlayer private constructor(private val context: Context) {
     init {
         Diag.init(context)
         Taste.onSignal = { kind, track, value ->
+            // A radio pick the listener likes is theirs from then on.
+            if (kind == Taste.Kind.LIKE) currentTrack?.takeIf { it.radio && Taste.key(it) == Taste.key(track) }?.let(::remember)
             radioPool.execute {
                 // The session first (mood, anchors), then the revision of upcoming picks.
                 if (radioSeed != null) runCatching { Radio.onSignal(context, kind, track, value) }
@@ -406,7 +408,10 @@ class FilePlayer private constructor(private val context: Context) {
         val radioOn: Boolean get() = radioSeed != null && repeat == Repeat.OFF
         val radioLooking: Boolean get() = radioBusy
 
-        fun state(s: State, reason: String? = null) = setState(s, reason)
+        fun state(s: State, reason: String? = null) {
+            setState(s, reason)
+            if (s == State.PLAYING) heard()
+        }
         fun index(i: Int) {
             if (i != currentIndex) logSongLevels(queue.getOrNull(currentIndex)?.title)
             currentIndex = i
@@ -443,7 +448,12 @@ class FilePlayer private constructor(private val context: Context) {
             lastFormat = null
         }
         fun snapshot(): Pair<List<Track>, List<String>> = synchronized(eqLock) { queue to queueKeys }
+        /** Skipped inside its first quarter: not really played, so not in the history either. */
+        fun leftEarly(track: Track) {
+            persistPool.execute { runCatching { settings.removeFromHistory(track) } }
+        }
         fun trackStarted() {
+            if (state == State.PLAYING) heard()     // straight on from the song before
             extendRadioIfNeeded()
             scheduleSave()
         }
@@ -459,17 +469,39 @@ class FilePlayer private constructor(private val context: Context) {
         fun save() = saveQueue()
     }
 
+    /** The queue entry last written to the history, so each is written once. */
+    private var heardKey: String? = null
+
+    /** The current song makes sound: "Recently played" gets it, unless the radio chose it. */
+    private fun heard() {
+        val (track, key) = synchronized(eqLock) { queue.getOrNull(currentIndex) to queueKeys.getOrNull(currentIndex) }
+        if (track == null || key == heardKey) return
+        heardKey = key
+        if (!track.radio) remember(track)
+    }
+
+    private fun remember(track: Track) {
+        val own = track.copy(radio = false)
+        persistPool.execute { runCatching { settings.recordPlayed(own) } }
+    }
+
+    /** What the listener asks for is their choice, even a song the radio once picked. */
+    private fun chosen(tracks: List<Track>): List<Track> =
+        if (tracks.none { it.radio }) tracks else tracks.map { it.copy(radio = false) }
+
     // ---------------------------------------------------------------- controls
 
     fun play(
-        tracks: List<Track>,
+        requested: List<Track>,
         startIndex: Int = 0,
         title: String? = null,
         startAtMs: Long = 0,
         /** When set, the queue is topped up one track at a time from this seed's artist. */
         radio: Track? = null,
     ) {
-        if (tracks.isEmpty()) return
+        if (requested.isEmpty()) return
+        // Resuming the queue as it is keeps the radio's picks marked.
+        val tracks = if (requested === queue) requested else chosen(requested)
         // Playing something else while a track was underway is a skip (but a resume from IDLE is
         // not: state IDLE/ERROR never reaches this branch).
         val wasPlaying = currentTrack
@@ -721,7 +753,9 @@ class FilePlayer private constructor(private val context: Context) {
      * Appends to the end of the queue. Only the tail changes, so a running worker — which reads
      * [queue] per track — never sees an index shift.
      */
-    fun enqueue(tracks: List<Track>): List<String> {
+    fun enqueue(tracks: List<Track>): List<String> = append(chosen(tracks))
+
+    private fun append(tracks: List<Track>): List<String> {
         if (tracks.isEmpty()) return emptyList()
         val keys = tracks.map { newKey() }
         synchronized(eqLock) {
@@ -932,7 +966,7 @@ class FilePlayer private constructor(private val context: Context) {
             }
             DLog.i(TAG, "Radio: ${if (found == null) "library fallback" else "pick"} after ${took}ms")
             DLog.i(TAG, "Radio: queuing \"${next.title}\" — ${next.artist}")
-            radioKeys.addAll(enqueue(listOf(next)))
+            radioKeys.addAll(append(listOf(next.copy(radio = true))))
             if (!exoActive) MediaCache.prefetch(context, next)
             if (followNewTrack) {
                 // The user pressed "next" at the end of the queue: jump to what just arrived.
@@ -1845,7 +1879,7 @@ class FilePlayer private constructor(private val context: Context) {
                             // History/recommendations should reflect what was really heard, not
                             // what was merely requested (some source ids have no stream at all).
                             queue.getOrNull(currentIndex)?.let { began ->
-                                persistPool.execute { runCatching { settings.recordPlayed(began) } }
+                                if (!began.radio) remember(began)
                                 runCatching { Taste.onPlay(context, began) }
                             }
                         }
